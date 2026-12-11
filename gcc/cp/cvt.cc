@@ -1117,8 +1117,10 @@ maybe_warn_nodiscard (tree expr, impl_conv_void implicit)
   if (TREE_CODE (expr) == TARGET_EXPR)
     call = TARGET_EXPR_INITIAL (expr);
   /* If await_resume returns a class prvalue, the TARGET_EXPR is initialized
-     by the CO_AWAIT_EXPR; what is discarded is the result of the
-     await_resume call.  */
+     by the CO_AWAIT_EXPR (or the CO_YIELD_EXPR that wraps it); what is
+     discarded is the result of the await_resume call.  */
+  if (TREE_CODE (call) == CO_YIELD_EXPR)
+    call = TREE_OPERAND (call, 1);
   if (TREE_CODE (call) == CO_AWAIT_EXPR)
     if (tree awr = co_await_get_resume_call (call))
       call = awr;
@@ -1574,6 +1576,14 @@ convert_to_void (tree expr, impl_conv_void implicit, tsubst_flags_t complain)
     case CO_AWAIT_EXPR:
       if (auto awr = co_await_get_resume_call (expr))
 	convert_to_void (awr, implicit, complain);
+      break;
+
+    case CO_YIELD_EXPR:
+      /* The result of a co_yield is that of the co_await in operand 1.  */
+      if (TREE_OPERAND (expr, 1)
+	  && TREE_CODE (TREE_OPERAND (expr, 1)) == CO_AWAIT_EXPR)
+	if (auto awr = co_await_get_resume_call (TREE_OPERAND (expr, 1)))
+	  convert_to_void (awr, implicit, complain);
       break;
 
     default:;
