@@ -6743,8 +6743,14 @@ cp_coroutine_transform::build_ramp_function ()
 	 a temp which is then used to initialize the return object, including
 	 NVRO.  */
 
+      /* When the function's return type differs from that of the result of
+	 get_return_object () only in cv-qualification, give the temp the
+	 return type, since it then becomes the return object (c++/121851).  */
+      tree gro_var_type = gro_type;
+      if (same_type_ignoring_top_level_qualifiers_p (gro_type, fn_return_type))
+	gro_var_type = fn_return_type;
       coro_gro
-	= coro_build_and_push_artificial_var (loc, "_Coro_gro", gro_type,
+	= coro_build_and_push_artificial_var (loc, "_Coro_gro", gro_var_type,
 					      orig_fn_decl, NULL_TREE);
 
       r = cp_build_init_expr (coro_gro, STRIP_REFERENCE_REF (get_ro));
