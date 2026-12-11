@@ -5765,6 +5765,13 @@ register_local_var_uses (tree *stmt, int *do_subtree, void *d)
       if (local_var.is_static)
 	continue;
 
+      /* Once an expansion statement has been expanded, the pattern decl of
+	 its for-range-declaration is left in the enclosing scope with
+	 error_mark_node type (see finish_expansion_stmt).  It is never used,
+	 so it needs no frame entry (c++/127640).  */
+      if (lvtype == error_mark_node)
+	continue;
+
       poly_uint64 size;
       if (TREE_CODE (lvtype) == ARRAY_TYPE
 	  && !poly_int_tree_p (DECL_SIZE_UNIT (lvar), &size))
