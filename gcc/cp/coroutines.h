@@ -108,6 +108,9 @@ struct local_vars_frame_data
   bool no_suspend_scope_p = false;
   /* The variables that cannot be live when the coroutine is suspended.  */
   auto_vec<tree> not_live_vars;
+  /* Whether there is a suspension point in a compound statement, for those
+     that we have looked at.  */
+  hash_map<tree, bool> suspends;
 
   local_vars_frame_data (hash_map<tree, local_var_info> *_lvu,
 			 vec<coro_frame_scope> *_scopes,

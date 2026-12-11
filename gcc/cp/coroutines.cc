@@ -6509,14 +6509,75 @@ loop_cond_prep (tree stmt, vec<tree *> &inner, vec<tree *> &outer)
     }
 }
 
-/* A tree-walk callback that returns a suspension point, if there is one.  */
+/* Whether there is a suspension point in a compound statement, for each of
+   those that we have looked at.  */
+
+typedef hash_map<tree, bool> suspend_cache;
+
+struct suspend_walk_data
+{
+  suspend_cache *cache;
+  tree root;
+};
+
+static bool tree_suspends_p (tree, suspend_cache &);
+
+/* True for the statements for which we remember whether they contain a
+   suspension point.  We look at each scope and at the statements that
+   follow a declaration in it, so that without this we would walk a
+   statement once for each of the scopes and statements that it is nested
+   in.  */
+
+static bool
+suspend_cached_stmt_p (tree t)
+{
+  switch (TREE_CODE (t))
+    {
+    case BIND_EXPR:
+    case IF_STMT:
+    case FOR_STMT:
+    case WHILE_STMT:
+    case DO_STMT:
+    case SWITCH_STMT:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/* A tree-walk callback that returns a suspension point, if there is one.
+   The data is a suspend_walk_data.  */
 
 static tree
-find_suspend_point (tree *stmt, int *, void *)
+find_suspend_point (tree *stmt, int *walk_subtrees, void *d)
 {
-  if (TREE_CODE (*stmt) == CO_AWAIT_EXPR || TREE_CODE (*stmt) == CO_YIELD_EXPR)
-    return *stmt;
+  suspend_walk_data *data = (suspend_walk_data *) d;
+  tree t = *stmt;
+  if (TREE_CODE (t) == CO_AWAIT_EXPR || TREE_CODE (t) == CO_YIELD_EXPR)
+    return t;
+  if (t != data->root && suspend_cached_stmt_p (t))
+    {
+      *walk_subtrees = 0;
+      if (tree_suspends_p (t, *data->cache))
+	return t;
+    }
   return NULL_TREE;
+}
+
+/* Return true if there is a suspension point in T.  */
+
+static bool
+tree_suspends_p (tree t, suspend_cache &cache)
+{
+  bool cached_p = suspend_cached_stmt_p (t);
+  if (cached_p)
+    if (bool *known = cache.get (t))
+      return *known;
+  suspend_walk_data data = {&cache, t};
+  bool res = cp_walk_tree_without_duplicates (&t, find_suspend_point, &data);
+  if (cached_p)
+    cache.put (t, res);
+  return res;
 }
 
 /* Return true if the coroutine can be suspended while the scope of the
@@ -6524,29 +6585,36 @@ find_suspend_point (tree *stmt, int *, void *)
    be moved into it.  */
 
 static bool
-bind_scope_suspends_p (tree bind, vec<tree *> &inner)
+bind_scope_suspends_p (tree bind, vec<tree *> &inner, suspend_cache &cache)
 {
-  if (cp_walk_tree_without_duplicates (&BIND_EXPR_BODY (bind),
-				       find_suspend_point, NULL))
+  if (tree_suspends_p (bind, cache))
     return true;
-  for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
-    if (VAR_P (v)
-	&& DECL_INITIAL (v)
-	&& cp_walk_tree_without_duplicates (&DECL_INITIAL (v),
-					    find_suspend_point, NULL))
-      return true;
   for (tree *t : inner)
-    if (cp_walk_tree_without_duplicates (t, find_suspend_point, NULL))
+    if (*t && tree_suspends_p (*t, cache))
       return true;
   return false;
 }
 
+/* The data for scan_decls_and_suspends.  */
+
+struct decl_scan_data
+{
+  /* The variables of the BIND_EXPR.  */
+  hash_set<tree> vars;
+  /* Those for which we have seen a declaration.  */
+  hash_set<tree> declared;
+  /* Those that have been declared, with no suspension point since.  */
+  auto_vec<tree, 8> active;
+  suspend_cache &cache;
+
+  decl_scan_data (suspend_cache &c) : cache (c) {}
+};
+
 /* Subroutine of find_vars_not_live_at_suspend.  STMT is (part of) the body
-   of the BIND_EXPR with the variables VARS.  ACTIVE holds the variables that
-   have been declared so far, with no suspension point since.  */
+   of the BIND_EXPR that D is for.  */
 
 static void
-scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
+scan_decls_and_suspends (tree stmt, decl_scan_data &d)
 {
   if (!stmt)
     return;
@@ -6554,13 +6622,13 @@ scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
     {
     case STATEMENT_LIST:
       for (tree s : tsi_range (stmt))
-	scan_decls_and_suspends (s, vars, active);
+	scan_decls_and_suspends (s, d);
       return;
 
     case CLEANUP_STMT:
       /* This is how the rest of a block is represented, after the
 	 declaration of a variable that has a cleanup.  */
-      scan_decls_and_suspends (CLEANUP_BODY (stmt), vars, active);
+      scan_decls_and_suspends (CLEANUP_BODY (stmt), d);
       stmt = CLEANUP_EXPR (stmt);
       break;
 
@@ -6573,13 +6641,13 @@ scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
 	   for the array), so this only works for the user's variables.  */
 	if (VAR_P (decl)
 	    && !DECL_ARTIFICIAL (decl)
-	    && chain_member (decl, vars))
+	    && d.vars.contains (decl))
 	  {
-	    if (active.contains (decl))
+	    if (d.declared.add (decl))
 	      /* Declared twice?  Be conservative.  */
-	      active.truncate (0);
+	      d.active.truncate (0);
 	    else
-	      active.safe_push (decl);
+	      d.active.safe_push (decl);
 	  }
       }
       break;
@@ -6588,9 +6656,9 @@ scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
       break;
     }
   if (stmt
-      && !active.is_empty ()
-      && cp_walk_tree_without_duplicates (&stmt, find_suspend_point, NULL))
-    active.truncate (0);
+      && !d.active.is_empty ()
+      && tree_suspends_p (stmt, d.cache))
+    d.active.truncate (0);
 }
 
 /* A variable is active from its declaration to the end of its block; when
@@ -6606,12 +6674,14 @@ scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
    position.  */
 
 static void
-find_vars_not_live_at_suspend (tree bind, hash_set<tree> &locals)
+find_vars_not_live_at_suspend (tree bind, hash_set<tree> &locals,
+			       suspend_cache &cache)
 {
-  auto_vec<tree, 8> active;
-  scan_decls_and_suspends (BIND_EXPR_BODY (bind), BIND_EXPR_VARS (bind),
-			   active);
-  for (tree v : active)
+  decl_scan_data d (cache);
+  for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
+    d.vars.add (v);
+  scan_decls_and_suspends (BIND_EXPR_BODY (bind), d);
+  for (tree v : d.active)
     locals.add (v);
 }
 
@@ -6661,14 +6731,14 @@ register_bind_scope (tree bind, vec<tree *> &inner,
   bool outer_no_suspend_p = lvd->no_suspend_scope_p;
   if (!lvd->no_suspend_scope_p
       && lvd->nest_depth > 0
-      && !bind_scope_suspends_p (bind, inner))
+      && !bind_scope_suspends_p (bind, inner, lvd->suspends))
     lvd->no_suspend_scope_p = true;
 
   /* Likewise the variables that are declared after the last suspension point
      in their scope.  */
   hash_set<tree> not_live;
   if (!lvd->no_suspend_scope_p && lvd->nest_depth > 0 && inner.is_empty ())
-    find_vars_not_live_at_suspend (bind, not_live);
+    find_vars_not_live_at_suspend (bind, not_live, lvd->suspends);
 
   tree lvar;
   unsigned serial = 0;
