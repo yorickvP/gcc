@@ -11444,6 +11444,25 @@ any_template_parm_r (tree t, void *data)
 	WALK_SUBTREE (TREE_TYPE (t));
       break;
 
+    case VAR_DECL:
+      /* Like a parameter, a local variable of a template may depend on a
+	 template parameter without explicitly naming it: through its type,
+	 or through its initializer when the type is deduced.  We do not
+	 always have the initializer here (think of a structured binding, or
+	 of the declaration of a range-based for loop), and the type is not
+	 known until the enclosing template is instantiated; so such a
+	 variable depends on all of the parameters that are in scope.  */
+      if (local_variable_p (t)
+	  && !(DECL_LANG_SPECIFIC (t) && DECL_TEMPLATE_INFO (t)))
+	{
+	  tree type = TREE_TYPE (t);
+	  if (!type || type_uses_auto (type) || DECL_DECOMPOSITION_P (t))
+	    WALK_SUBTREE (template_parms_to_args (ftpi->ctx_parms));
+	  else
+	    WALK_SUBTREE (type);
+	}
+      break;
+
     default:
       break;
     }
