@@ -301,10 +301,13 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
 
       struct __frame
       {
-	static void __dummy_resume_destroy() { }
+	// The resume and destroy functions are called with the address of
+	// the frame by __builtin_coro_resume and __builtin_coro_destroy,
+	// so their type must be void(void*).
+	static void __dummy_resume_destroy(void*) { }
 
-	void (*__r)() = __dummy_resume_destroy;
-	void (*__d)() = __dummy_resume_destroy;
+	void (*__r)(void*) = __dummy_resume_destroy;
+	void (*__d)(void*) = __dummy_resume_destroy;
 	struct noop_coroutine_promise __p;
       };
 
