@@ -2771,8 +2771,11 @@ transform_local_var_uses (tree *stmt, int *do_subtree, void *d)
 	    = lvd->local_var_uses->get_or_insert (lvar, &existed);
 	  gcc_checking_assert (existed);
 
-	  /* Re-write the variable's context to be in the actor func.  */
-	  DECL_CONTEXT (lvar) = lvd->context;
+	  /* Re-write the variable's context to be in the actor func.  The
+	     context of an enumerator is its enumeration type (whose context
+	     we change with the TYPE_DECL for it).  */
+	  if (TREE_CODE (lvar) != CONST_DECL)
+	    DECL_CONTEXT (lvar) = lvd->context;
 
 	  /* For capture proxies, this could include the decl value expr.  */
 	  if (local_var.is_lambda_capture || local_var.has_value_expr_p)
