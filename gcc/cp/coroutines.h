@@ -104,6 +104,10 @@ struct local_vars_frame_data
   bool saw_capture = false;
   bool local_var_seen = false;
   bool shared_bind_p = false;
+  /* True if we are in a scope that contains no suspension point.  */
+  bool no_suspend_scope_p = false;
+  /* The variables that cannot be live when the coroutine is suspended.  */
+  auto_vec<tree> not_live_vars;
 
   local_vars_frame_data (hash_map<tree, local_var_info> *_lvu,
 			 vec<coro_frame_scope> *_scopes,
@@ -147,6 +151,8 @@ private:
   /* The scope tree of the coroutine body and a map from each BIND_EXPR to
      its index in it.  */
   auto_vec<coro_frame_scope> frame_scopes;
+  /* Frame fields made for variables that turned out not to need one.  */
+  hash_set<tree> unused_frame_fields;
   hash_map<tree, unsigned> bind_scopes;
   /* Maps each aggregate type that we create to overlay the frame storage of
      disjoint scopes to the field that contains it.  */

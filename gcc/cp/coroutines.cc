@@ -6424,6 +6424,112 @@ loop_cond_prep (tree stmt, vec<tree *> &inner, vec<tree *> &outer)
     }
 }
 
+/* A tree-walk callback that returns a suspension point, if there is one.  */
+
+static tree
+find_suspend_point (tree *stmt, int *, void *)
+{
+  if (TREE_CODE (*stmt) == CO_AWAIT_EXPR || TREE_CODE (*stmt) == CO_YIELD_EXPR)
+    return *stmt;
+  return NULL_TREE;
+}
+
+/* Return true if the coroutine can be suspended while the scope of the
+   BIND_EXPR BIND is active; INNER points to trees outside of BIND that will
+   be moved into it.  */
+
+static bool
+bind_scope_suspends_p (tree bind, vec<tree *> &inner)
+{
+  if (cp_walk_tree_without_duplicates (&BIND_EXPR_BODY (bind),
+				       find_suspend_point, NULL))
+    return true;
+  for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
+    if (VAR_P (v)
+	&& DECL_INITIAL (v)
+	&& cp_walk_tree_without_duplicates (&DECL_INITIAL (v),
+					    find_suspend_point, NULL))
+      return true;
+  for (tree *t : inner)
+    if (cp_walk_tree_without_duplicates (t, find_suspend_point, NULL))
+      return true;
+  return false;
+}
+
+/* Subroutine of find_vars_not_live_at_suspend.  STMT is (part of) the body
+   of the BIND_EXPR with the variables VARS.  ACTIVE holds the variables that
+   have been declared so far, with no suspension point since.  */
+
+static void
+scan_decls_and_suspends (tree stmt, tree vars, vec<tree> &active)
+{
+  if (!stmt)
+    return;
+  switch (TREE_CODE (stmt))
+    {
+    case STATEMENT_LIST:
+      for (tree s : tsi_range (stmt))
+	scan_decls_and_suspends (s, vars, active);
+      return;
+
+    case CLEANUP_STMT:
+      /* This is how the rest of a block is represented, after the
+	 declaration of a variable that has a cleanup.  */
+      scan_decls_and_suspends (CLEANUP_BODY (stmt), vars, active);
+      stmt = CLEANUP_EXPR (stmt);
+      break;
+
+    case DECL_EXPR:
+      {
+	tree decl = DECL_EXPR_DECL (stmt);
+	/* The variables that we make when flattening a statement can be
+	   used before the point at which they are declared (the elements of
+	   an array, say, are initialized by statements that precede the one
+	   for the array), so this only works for the user's variables.  */
+	if (VAR_P (decl)
+	    && !DECL_ARTIFICIAL (decl)
+	    && chain_member (decl, vars))
+	  {
+	    if (active.contains (decl))
+	      /* Declared twice?  Be conservative.  */
+	      active.truncate (0);
+	    else
+	      active.safe_push (decl);
+	  }
+      }
+      break;
+
+    default:
+      break;
+    }
+  if (stmt
+      && !active.is_empty ()
+      && cp_walk_tree_without_duplicates (&stmt, find_suspend_point, NULL))
+    active.truncate (0);
+}
+
+/* A variable is active from its declaration to the end of its block; when
+   control is transferred back past the declaration it is destroyed.  So the
+   value of a variable only has to be preserved across the suspension points
+   that come after its declaration in the block.  Find the variables of the
+   BIND_EXPR BIND for which there are none, and add them to LOCALS; those do
+   not need to be in the coroutine frame.
+
+   We only consider user variables that are declared by a statement of the
+   block itself, since for a declaration that is nested in some other
+   statement (in a loop, say) we cannot tell what comes after it by
+   position.  */
+
+static void
+find_vars_not_live_at_suspend (tree bind, hash_set<tree> &locals)
+{
+  auto_vec<tree, 8> active;
+  scan_decls_and_suspends (BIND_EXPR_BODY (bind), BIND_EXPR_VARS (bind),
+			   active);
+  for (tree v : active)
+    locals.add (v);
+}
+
 /* Process the BIND_EXPR BIND for register_local_var_uses, with the data D.
    INNER points to trees outside of BIND that will be moved into it.  */
 
@@ -6459,6 +6565,25 @@ register_bind_scope (tree bind, vec<tree *> &inner,
 	parent.first_child = scope;
       parent.last_child = scope;
     }
+
+  /* The variables of a scope that contains no suspension point cannot be
+     live while the coroutine is suspended, so they do not need to be in the
+     frame: they can stay local variables of the actor, like the temporaries
+     of a statement with no await expression.  That goes for the scopes that
+     are nested in it too.  The outermost scope holds the state of the
+     coroutine, which is always in the frame.  We note these variables here;
+     the caller decides whether to use that.  */
+  bool outer_no_suspend_p = lvd->no_suspend_scope_p;
+  if (!lvd->no_suspend_scope_p
+      && lvd->nest_depth > 0
+      && !bind_scope_suspends_p (bind, inner))
+    lvd->no_suspend_scope_p = true;
+
+  /* Likewise the variables that are declared after the last suspension point
+     in their scope.  */
+  hash_set<tree> not_live;
+  if (!lvd->no_suspend_scope_p && lvd->nest_depth > 0 && inner.is_empty ())
+    find_vars_not_live_at_suspend (bind, not_live);
 
   tree lvar;
   unsigned serial = 0;
@@ -6541,6 +6666,8 @@ register_bind_scope (tree bind, vec<tree *> &inner,
       local_var.field_id = coro_make_frame_entry (field_list, buf,
 						  lvtype, lvd->loc);
       local_var.field_decl = *field_list;
+      if (lvd->no_suspend_scope_p || not_live.contains (lvar))
+	lvd->not_live_vars.safe_push (lvar);
       /* The frame field replaces the variable, so it must keep any extra
 	 alignment that was requested for the variable (as opposed to its
 	 type), with alignas or the aligned attribute.  */
@@ -6563,6 +6690,7 @@ register_bind_scope (tree bind, vec<tree *> &inner,
     cp_walk_tree_without_duplicates (t, register_local_var_uses, lvd);
   lvd->cur_scope = (*lvd->scopes)[scope].parent;
   lvd->nest_depth--;
+  lvd->no_suspend_scope_p = outer_no_suspend_p;
 }
 
 /* A tree-walk callback that processes one bind expression noting local
@@ -6754,7 +6882,8 @@ cp_coroutine_transform::layout_frame_scope (unsigned s, bool overlap,
   /* The fields of the scope's own vars come first, in declaration order.  */
   auto_vec<tree> own;
   for (tree f = frame_scopes[s].fields; f; f = DECL_CHAIN (f))
-    own.safe_push (f);
+    if (!unused_frame_fields.contains (f))
+      own.safe_push (f);
   while (!own.is_empty ())
     fields.safe_push (own.pop ());
 
@@ -8047,6 +8176,17 @@ cp_coroutine_transform::apply_transforms ()
   bool overlap = (cxx_dialect >= cxx11 && !seen_error ()
 		  && !local_vars_data.shared_bind_p
 		  && frame_scopes_disjoint_p ());
+  /* Likewise, when each var is only used within its scope, those that cannot
+     be live while the coroutine is suspended (see register_bind_scope) do
+     not need to be in the frame at all.  */
+  if (overlap)
+    for (tree var : local_vars_data.not_live_vars)
+      {
+	local_var_info *lv = local_var_uses.get (var);
+	gcc_checking_assert (lv && lv->field_decl);
+	unused_frame_fields.add (lv->field_decl);
+	lv->field_id = lv->field_decl = NULL_TREE;
+      }
   auto_vec<tree> fields;
   for (unsigned s = 0; s < frame_scopes.length (); s++)
     if (frame_scopes[s].parent < 0)
