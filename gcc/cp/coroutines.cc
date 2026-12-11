@@ -829,8 +829,19 @@ coro_promise_type_found_p (tree fndecl, location_t loc)
       if (coro_info->promise_type == NULL_TREE)
 	{
 	  if (!coro_info->coro_promise_error_emitted)
-	    error_at (loc, "unable to find the promise type for"
-		      " this coroutine");
+	    {
+	      auto_diagnostic_group d;
+	      error_at (loc, "unable to find the promise type for"
+			" this coroutine");
+	      /* Say where we looked, unless the member was found but was
+		 unusable (and that has already been diagnosed).  */
+	      if (templ_class
+		  && !lookup_member (templ_class, coro_promise_type_identifier,
+				     /*protect=*/0, /*want_type=*/true,
+				     tf_none))
+		inform (loc, "%qT has no member named %qE", templ_class,
+			coro_promise_type_identifier);
+	    }
 	  coro_info->coro_promise_error_emitted = true;
 	  return false;
 	}
