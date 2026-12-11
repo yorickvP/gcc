@@ -1994,6 +1994,27 @@ finish_co_return_stmt (location_t kw, tree expr)
   return add_stmt (expr);
 }
 
+/* Return true if argument N of the call CALL to a coroutine built-in is an
+   integer constant, as the lowering in coroutine-passes.cc requires, or is
+   value-dependent (and so is checked when the template is instantiated).
+   Outside of templates, replace the argument by its constant value.
+   TREE_CONSTANT is not enough: an address cast to an integer type is
+   TREE_CONSTANT, but its value is only known at link time (c++/127993).  */
+
+static bool
+coro_validate_builtin_constant_arg (tree call, int n)
+{
+  tree &arg = CALL_EXPR_ARG (call, n);
+  if (value_dependent_expression_p (arg))
+    return true;
+  tree folded = fold_non_dependent_expr (arg, tf_none);
+  if (TREE_CODE (folded) != INTEGER_CST)
+    return false;
+  if (!processing_template_decl)
+    arg = folded;
+  return true;
+}
+
 /* We need to validate the arguments to __builtin_coro_promise, since the
    second two must be constant, and the builtins machinery doesn't seem to
    deal with that properly.  */
@@ -2015,30 +2036,23 @@ coro_validate_builtin_call (tree call, tsubst_flags_t)
 	   Argument 1 must be a constant of size type.  It probably makes
 	   little sense if it's not a power of 2, but that isn't specified
 	   formally.  */
-	tree arg = CALL_EXPR_ARG (call, 1);
-	location_t loc = EXPR_LOCATION (arg);
-
-	/* We expect alignof expressions in templates.  */
-	if (TREE_CODE (arg) == ALIGNOF_EXPR)
-	  ;
-	else if (!TREE_CONSTANT (arg))
+	if (!coro_validate_builtin_constant_arg (call, 1))
 	  {
-	    error_at (loc, "the align argument to %<__builtin_coro_promise%>"
-			   " must be a constant");
+	    error_at (cp_expr_loc_or_input_loc (CALL_EXPR_ARG (call, 1)),
+		      "the align argument to %<__builtin_coro_promise%>"
+		      " must be an integer constant");
 	    return error_mark_node;
 	  }
 	/* Argument 2 is the direction - to / from handle address to promise
 	   address.  */
-	arg = CALL_EXPR_ARG (call, 2);
-	loc = EXPR_LOCATION (arg);
-	if (!TREE_CONSTANT (arg))
+	if (!coro_validate_builtin_constant_arg (call, 2))
 	  {
-	    error_at (loc, "the direction argument to"
-			   " %<__builtin_coro_promise%> must be a constant");
+	    error_at (cp_expr_loc_or_input_loc (CALL_EXPR_ARG (call, 2)),
+		      "the direction argument to %<__builtin_coro_promise%>"
+		      " must be an integer constant");
 	    return error_mark_node;
 	  }
 	return call;
-	break;
       }
     }
 }
