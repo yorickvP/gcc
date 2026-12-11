@@ -3746,6 +3746,23 @@ flatten_promote_temp (tree *expr_p, coro_flatten_data *fd)
     }
 }
 
+/* tree-walk callback that collects, in the vector D, the temporaries with a
+   cleanup that is only run on exceptions that belong to the full-expression
+   we are walking (and not to another one that is nested in it).  */
+
+static tree
+flatten_find_eh_only_temps (tree *expr_p, int *dosub, void *d)
+{
+  tree expr = *expr_p;
+  if (TYPE_P (expr) || flatten_opaque_stmt_p (expr))
+    *dosub = 0;
+  else if (TREE_CODE (expr) == TARGET_EXPR
+	   && TARGET_EXPR_CLEANUP (expr)
+	   && CLEANUP_EH_ONLY (expr))
+    ((vec<tree> *) d)->safe_push (expr);
+  return NULL_TREE;
+}
+
 /* tree-walk callback that returns the first expression that modifies the
    variable D.  We only use this for variables that do not have their address
    taken.  */
@@ -4552,10 +4569,46 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
       return;
 
     case CLEANUP_POINT_EXPR:
-      /* The temporaries that this would clean up are going to be promoted
-	 to variables that are cleaned up at the end of the statement.  */
-      *expr_p = TREE_OPERAND (expr, 0);
-      flatten_expr (expr_p, fd, lvalue_p);
+      {
+	/* The temporaries that this would clean up are going to be promoted
+	   to variables that are cleaned up at the end of the statement.
+	   That is too late to disable a cleanup that is only to be run when
+	   the evaluation of this expression does not complete: the one that
+	   frees the exception object in a throw-expression must not be
+	   active any more when the object is thrown, which is the next
+	   thing we do in the same statement.  So we make such a cleanup
+	   conditional on a flag, that we clear here.  */
+	auto_vec<tree, 2> eh_temps;
+	if (VOID_TYPE_P (TREE_TYPE (expr)))
+	  cp_walk_tree (&TREE_OPERAND (expr, 0), flatten_find_eh_only_temps,
+			&eh_temps, NULL);
+	tree clear = NULL_TREE;
+	for (tree t : eh_temps)
+	  {
+	    tree guard = coro_build_flatten_var (fd, "Eg", boolean_type_node);
+	    /* The cleanup is not in effect before the temporary has been
+	       initialized, so that we can set the flag from the start.  */
+	    flatten_insert_node (fd, guard,
+				 cp_build_init_expr (guard,
+						     boolean_true_node));
+	    TARGET_EXPR_CLEANUP (t)
+	      = build3 (COND_EXPR, void_type_node, guard,
+			TARGET_EXPR_CLEANUP (t), void_node);
+	    /* It also has to be run when the coroutine is destroyed while it
+	       is suspended in this expression.  */
+	    CLEANUP_EH_ONLY (t) = false;
+	    tree c = build2 (MODIFY_EXPR, boolean_type_node, guard,
+			     boolean_false_node);
+	    c = convert_to_void (c, ICV_STATEMENT, tf_none);
+	    clear = (clear
+		     ? build2 (COMPOUND_EXPR, void_type_node, clear, c) : c);
+	  }
+	*expr_p = TREE_OPERAND (expr, 0);
+	if (clear)
+	  *expr_p = build2_loc (EXPR_LOCATION (expr), COMPOUND_EXPR,
+				void_type_node, *expr_p, clear);
+	flatten_expr (expr_p, fd, lvalue_p);
+      }
       return;
 
     case SAVE_EXPR:
