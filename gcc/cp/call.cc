@@ -14399,7 +14399,15 @@ set_up_extended_temp_cleanup (tree var, tree init,
 	  cleanup = build3 (COND_EXPR, void_type_node,
 			    *cond_guard, cleanup, NULL_TREE);
 	}
-      if (flag_exceptions && TREE_CODE (TREE_TYPE (var)) != ARRAY_TYPE)
+      /* In a coroutine, the coroutine can also be destroyed while it is
+	 suspended at an await expression in the rest of the initializer;
+	 the coroutine transformation then runs this cleanup too (see
+	 maybe_promote_temps), so we need it even without exceptions.  */
+      bool in_coroutine = (current_function_decl
+			   && DECL_LANG_SPECIFIC (current_function_decl)
+			   && DECL_COROUTINE_P (current_function_decl));
+      if ((flag_exceptions || in_coroutine)
+	  && TREE_CODE (TREE_TYPE (var)) != ARRAY_TYPE)
 	{
 	  /* The normal cleanup for this extended variable isn't pushed
 	     until cp_finish_decl, so we need to retain a TARGET_EXPR
