@@ -3828,12 +3828,17 @@ flatten_truth_if_to_cond (tree *expr_p, coro_flatten_data *fd)
   if (!needs_flatten_p (TREE_OPERAND (expr, 1), fd->temps_used))
     return false;
   bool is_or = TREE_CODE (expr) == TRUTH_ORIF_EXPR;
+  tree type = TREE_TYPE (expr);
   tree cond = TREE_OPERAND (expr, 0);
   if (is_or)
-    cond = build1 (TRUTH_NOT_EXPR, boolean_type_node, cond);
-  *expr_p = build3_loc (EXPR_LOCATION (expr), COND_EXPR, TREE_TYPE (expr),
-			cond, TREE_OPERAND (expr, 1),
-			is_or ? boolean_true_node : boolean_false_node);
+    cond = build1 (TRUTH_NOT_EXPR, TREE_TYPE (cond), cond);
+  /* The expression need not have the same type as its operands (when a
+     conversion to an integer type has been folded into it).  */
+  tree rhs = TREE_OPERAND (expr, 1);
+  if (!same_type_p (TREE_TYPE (rhs), type))
+    rhs = build_nop (type, rhs);
+  *expr_p = build3_loc (EXPR_LOCATION (expr), COND_EXPR, type, cond, rhs,
+			constant_boolean_node (is_or, type));
   return true;
 }
 
