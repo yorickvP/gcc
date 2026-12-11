@@ -1416,9 +1416,14 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
       tree o_a = o;
       if (glvalue_p (o))
 	{
-	  /* Build a reference variable for a non-stable lvalue o.  */
+	  /* Build a reference variable for a non-stable lvalue o.  When that
+	     is something like a conditional expression, we need to take the
+	     address of the object that is selected (the middle end would take
+	     the address of a copy).  */
 	  p_type = cp_build_reference_type (p_type, xvalue_p (o));
-	  o_a = build_address (o);
+	  o_a = unary_complex_lvalue (ADDR_EXPR, o);
+	  if (!o_a || o_a == error_mark_node)
+	    o_a = build_address (o);
 	  o_a = cp_fold_convert (p_type, o_a);
 	}
       e_var = get_awaitable_var (suspend_kind, p_type);
@@ -2981,7 +2986,7 @@ register_await_info (tree await_expr, tree aw_type, tree aw_nam,
    function and locally within a single statement).  */
 
 static tree
-register_awaits (tree *stmt, int *, void *d)
+register_awaits (tree *stmt, int *do_subtree, void *d)
 {
   tree aw_expr = *stmt;
 
@@ -2990,6 +2995,11 @@ register_awaits (tree *stmt, int *, void *d)
 
   if (TREE_CODE (aw_expr) != CO_AWAIT_EXPR)
     return NULL_TREE;
+
+  /* Any await expression that was part of the operand has been moved to a
+     preceding statement by now, but there can still be a copy of it in the
+     original form of the operand (which is kept for diagnostics).  */
+  *do_subtree = 0;
 
   /* Count how many awaits the current expression contains.  */
   susp_frame_data *data = (susp_frame_data *) d;
@@ -3103,6 +3113,16 @@ struct var_nest_node
   var_nest_node *next;
   var_nest_node *then_cl;
   var_nest_node *else_cl;
+  /* When VAR was a temporary, the cleanup that the temporary had; otherwise
+     NULL_TREE and the usual cleanup for the type is used.  */
+  tree cleanup = NULL_TREE;
+  /* True if CLEANUP is only to be run when the scope is left other than by
+     normal completion.  */
+  bool eh_only = false;
+  /* True if INIT is a statement that does not contain any await expression
+     and is not part of the full expression we are flattening; it is added
+     as it is.  */
+  bool stmt_p = false;
 };
 
 /* A list of the expressions that will be evaluated after the one that is
@@ -3115,6 +3135,16 @@ struct coro_later_uses
   coro_later_uses *next;
 };
 
+/* One of the operands of an expression that is being flattened.  */
+
+struct coro_flatten_op
+{
+  tree *op;
+  bool lvalue_p;	/* True if the operand is used as an lvalue.  */
+  bool strict;		/* True if the language requires that this is evaluated
+			   before the operands that follow it.  */
+};
+
 /* The state needed while flattening the expression for one node.  */
 
 struct coro_flatten_data
@@ -3123,11 +3153,59 @@ struct coro_flatten_data
   hash_set<tree> *promoted;	/* Variables we have created or promoted.  */
   hash_set<tree> *temps_used;	/* Temporaries that we have dealt with.  */
   coro_later_uses *later;	/* Expressions evaluated after this node.  */
+  /* While we are dealing with one operand of an expression, the operands
+     that are evaluated after it, and from which we are going to move some
+     evaluations (at least a suspension) to before the expression.  */
+  vec<coro_flatten_op> *hoist_ops;
+  unsigned hoist_first, hoist_last;
 };
 
 static void flatten_await_stmt (var_nest_node *, hash_set<tree> *,
 				hash_set<tree> *, coro_later_uses *);
 static void flatten_expr (tree *, coro_flatten_data *, bool);
+static void flatten_unordered (tree *, coro_flatten_data *);
+
+/* Return true if STMT, when it is found inside a full expression, is
+   something that we do not look into; either a nested statement (for
+   example, a loop that initializes the elements of an array) or a full
+   expression in its own right.  */
+
+static bool
+flatten_opaque_stmt_p (tree stmt)
+{
+  return (STATEMENT_CLASS_P (stmt)
+	  || TREE_CODE (stmt) == BIND_EXPR
+	  || TREE_CODE (stmt) == CLEANUP_POINT_EXPR);
+}
+
+/* Return true if a copy of a value with TYPE can be used in place of the
+   expression that produced it.  */
+
+static bool
+flatten_copyable_type_p (tree type)
+{
+  if (!type)
+    return false;
+  if (TYPE_REF_P (type) || VECTOR_TYPE_P (type) || SCALAR_TYPE_P (type))
+    return true;
+  /* Class types that can be copied without anyone noticing.  */
+  return (CLASS_TYPE_P (type)
+	  && COMPLETE_TYPE_P (type)
+	  && !TREE_ADDRESSABLE (type));
+}
+
+/* Return true if EXPR is a SAVE_EXPR that we need to handle.  The gimplifier
+   holds the value of a SAVE_EXPR in a temporary, which will not survive a
+   suspension.  */
+
+static bool
+flatten_save_expr_p (tree expr)
+{
+  if (TREE_CODE (expr) != SAVE_EXPR)
+    return false;
+  tree type = TREE_TYPE (expr);
+  return type && (VOID_TYPE_P (type) || flatten_copyable_type_p (type));
+}
 
 /* tree-walk callback that returns the first sub-expression that means that
    the flattener must take some action; either an await expression or a
@@ -3143,9 +3221,17 @@ find_flatten_subtree (tree *expr_p, int *dosub, void *d)
     *dosub = 0;
   else if (TREE_CODE (expr) == CO_AWAIT_EXPR)
     return expr;
+  else if (flatten_opaque_stmt_p (expr)
+	   && !cp_walk_tree (expr_p, find_any_await, NULL, NULL))
+    /* A nested statement (which will be part of a statement expression)
+       that is executed without any suspension.  The lifetime of any
+       temporary in it ends with the statement.  */
+    *dosub = 0;
   else if (tmp_target_expr_p (expr)
 	   && !TARGET_EXPR_ELIDING_P (expr)
 	   && !temps_used->contains (expr))
+    return expr;
+  else if (flatten_save_expr_p (expr))
     return expr;
   return NULL_TREE;
 }
@@ -3182,11 +3268,62 @@ coro_build_flatten_var (coro_flatten_data *fd, const char *prefix, tree type)
    in the node we are working on will be evaluated after INIT.  */
 
 static void
-flatten_insert_node (coro_flatten_data *fd, tree var, tree init)
+flatten_insert_node (coro_flatten_data *fd, tree var, tree init,
+		     tree cleanup = NULL_TREE, bool eh_only = false)
 {
   var_nest_node *ins = new var_nest_node (var, init, fd->n->prev, fd->n);
+  ins->cleanup = cleanup;
+  ins->eh_only = eh_only;
   coro_later_uses later = { &fd->n->init, fd->later };
   flatten_await_stmt (ins, fd->promoted, fd->temps_used, &later);
+}
+
+/* tree-walk callback to record the variables declared by code that we have
+   just generated (for example, build_vec_init uses a pointer to the element
+   being initialized).  These do not belong to any scope, so we will declare
+   them in the one that we make for the statement.  */
+
+static tree
+flatten_find_new_decls (tree *stmt, int *do_subtree, void *d)
+{
+  hash_set<tree> *promoted = (hash_set<tree> *) d;
+  if (TYPE_P (*stmt) || TREE_CODE (*stmt) == BIND_EXPR)
+    *do_subtree = 0;
+  else if (TREE_CODE (*stmt) == DECL_EXPR)
+    {
+      *do_subtree = 0;
+      tree decl = DECL_EXPR_DECL (*stmt);
+      if (VAR_P (decl) && !TREE_STATIC (decl) && !DECL_EXTERNAL (decl))
+	promoted->add (decl);
+    }
+  return NULL_TREE;
+}
+
+/* Build the code to initialize the array DEST from INIT one element at a
+   time, so that we can flatten the initializers for the elements.  While that
+   is being done, there is a cleanup for the elements that have been
+   initialized so far; this is disabled on completion (when a cleanup for
+   DEST takes over).  The variables declared by the code are added to
+   PROMOTED.  */
+
+static tree
+flatten_build_vec_init (tree dest, tree init, hash_set<tree> *promoted)
+{
+  vec<tree, va_gc> *flags = make_tree_vector ();
+  tree code;
+  if (TREE_CODE (init) == VEC_INIT_EXPR)
+    code = expand_vec_init_expr (dest, init, tf_warning_or_error, &flags);
+  else
+    code = build_vec_init (dest, NULL_TREE, init,
+			   /*explicit_value_init_p=*/false, /*from_array=*/1,
+			   tf_warning_or_error, &flags);
+  if (code != error_mark_node)
+    for (tree f : flags)
+      code = build2 (COMPOUND_EXPR, void_type_node, code,
+		     build_disable_temp_cleanup (f));
+  release_tree_vector (flags);
+  cp_walk_tree (&code, flatten_find_new_decls, promoted, NULL);
+  return code;
 }
 
 /* *EXPR_P is a temporary, part of the node being worked on, that must be
@@ -3210,17 +3347,53 @@ flatten_promote_temp (tree *expr_p, coro_flatten_data *fd)
   free (buf);
   bool already_present = fd->promoted->add (var);
   gcc_checking_assert (!already_present);
-  init = cp_build_modify_expr (input_location, var, INIT_EXPR, init,
-			       tf_warning_or_error);
   /* Compiler-generated temporaries can also have uses (of the temporary or
      of its slot) in expressions that are evaluated later.  */
   proxy_replace pr = {t, var};
+  if (target_expr_needs_replace (t))
+    {
+      /* The initializer is not a value; it is some code that will initialize
+	 the temporary (or not, when we only need somewhere to attach the
+	 cleanup).  */
+      init = TARGET_EXPR_INITIAL (t);
+      cp_walk_tree (&init, replace_proxy, &pr, NULL);
+    }
+  else if (TREE_CODE (var_type) == ARRAY_TYPE)
+    {
+      if (TARGET_EXPR_INITIAL (t)
+	  && TREE_CODE (TARGET_EXPR_INITIAL (t)) == VEC_INIT_EXPR)
+	init = TARGET_EXPR_INITIAL (t);
+      init = flatten_build_vec_init (var, init, fd->promoted);
+      cp_walk_tree (&init, replace_proxy, &pr, NULL);
+    }
+  else
+    init = cp_build_modify_expr (input_location, var, INIT_EXPR, init,
+				 tf_warning_or_error);
+  /* The cleanup for the temporary becomes the cleanup for the variable; this
+     is usually a call to the DTOR, but for temporaries generated by the
+     compiler it can be something else (for example, to destroy the parts
+     of an object that have been constructed so far).  */
+  tree cleanup = TARGET_EXPR_CLEANUP (t);
+  bool eh_only = cleanup && CLEANUP_EH_ONLY (t);
+  if (cleanup)
+    {
+      TARGET_EXPR_CLEANUP (t) = NULL_TREE;
+      /* When the statement initializes a variable, wrap_temporary_cleanups
+	 arranges for that to be cleaned up if the cleanup for the temporary
+	 throws; we cannot represent that in the cleanup for a variable.  */
+      if (TREE_CODE (cleanup) == TRY_CATCH_EXPR
+	  && TRY_CATCH_IS_CLEANUP (cleanup))
+	cleanup = TREE_OPERAND (cleanup, 0);
+      cp_walk_tree (&cleanup, replace_proxy, &pr, NULL);
+    }
   /* Simplify for the case that we have an init containing the temp
      alone.  */
   if (t == n->init && n->var == NULL_TREE)
     {
       n->var = var;
       n->init = init;
+      n->cleanup = cleanup;
+      n->eh_only = eh_only;
       for (coro_later_uses *l = fd->later; l; l = l->next)
 	cp_walk_tree (l->expr, replace_proxy, &pr, NULL);
       flatten_await_stmt (n, fd->promoted, fd->temps_used, fd->later);
@@ -3232,42 +3405,168 @@ flatten_promote_temp (tree *expr_p, coro_flatten_data *fd)
       cp_walk_tree (&n->init, replace_proxy, &pr, NULL);
       for (coro_later_uses *l = fd->later; l; l = l->next)
 	cp_walk_tree (l->expr, replace_proxy, &pr, NULL);
-      flatten_insert_node (fd, var, init);
+      flatten_insert_node (fd, var, init, cleanup, eh_only);
     }
 }
 
-/* Return true if EXPR, which has no side-effects, will produce the same
-   value if its evaluation is deferred until after a suspension of the
-   coroutine.  */
+/* tree-walk callback that returns the first expression that modifies the
+   variable D.  We only use this for variables that do not have their address
+   taken.  */
+
+static tree
+flatten_find_modify (tree *expr_p, int *dosub, void *d)
+{
+  tree expr = *expr_p;
+  if (TYPE_P (expr))
+    {
+      *dosub = 0;
+      return NULL_TREE;
+    }
+  switch (TREE_CODE (expr))
+    {
+    default:
+      break;
+    case MODIFY_EXPR:
+    case INIT_EXPR:
+    case PREINCREMENT_EXPR:
+    case PREDECREMENT_EXPR:
+    case POSTINCREMENT_EXPR:
+    case POSTDECREMENT_EXPR:
+    case VA_ARG_EXPR:
+      {
+	tree lhs = TREE_OPERAND (expr, 0);
+	while (handled_component_p (lhs)
+	       || CONVERT_EXPR_P (lhs)
+	       || TREE_CODE (lhs) == NON_LVALUE_EXPR)
+	  lhs = TREE_OPERAND (lhs, 0);
+	if (lhs == (tree) d)
+	  return expr;
+      }
+      break;
+    }
+  return NULL_TREE;
+}
+
+/* Return true if the variable VAR (which does not have its address taken)
+   could be modified by one of the evaluations that we are moving to before
+   the expression that contains a use of it.  */
 
 static bool
-flatten_stable_value_p (tree expr)
+flatten_modified_p (tree var, coro_flatten_data *fd)
+{
+  if (!fd->hoist_ops)
+    return true;
+  for (unsigned i = fd->hoist_first; i <= fd->hoist_last; ++i)
+    if (cp_walk_tree ((*fd->hoist_ops)[i].op, flatten_find_modify, var, NULL))
+      return true;
+  return false;
+}
+
+static bool flatten_stable_lvalue_p (tree, coro_flatten_data *);
+
+/* EXPR has no side-effects, but the language requires that its value is
+   computed before something that we are going to evaluate (at least a
+   suspension of the coroutine) ahead of the expression that contains it.
+   Return true if EXPR will still produce the same value if it is left where
+   it is.  */
+
+static bool
+flatten_stable_value_p (tree expr, coro_flatten_data *fd)
 {
   STRIP_NOPS (expr);
   if (TREE_CONSTANT (expr))
     return true;
-  /* A local variable or parameter that does not have its address taken
-     cannot be altered while we are suspended.  */
-  if ((VAR_P (expr) || TREE_CODE (expr) == PARM_DECL)
-      && !TREE_STATIC (expr)
-      && !DECL_EXTERNAL (expr)
-      && !DECL_HAS_VALUE_EXPR_P (expr)
-      && !TREE_ADDRESSABLE (expr)
-      && !TREE_THIS_VOLATILE (expr)
-      && !TYPE_REF_P (TREE_TYPE (expr)))
-    return true;
-  return false;
+  switch (TREE_CODE (expr))
+    {
+    default:
+      return false;
+    case VAR_DECL:
+    case PARM_DECL:
+      /* A reference always refers to the same object.  */
+      if (TYPE_REF_P (TREE_TYPE (expr)))
+	return true;
+      /* A local variable or parameter that does not have its address taken
+	 cannot be altered while we are suspended, but it could be assigned
+	 to by something that we hoist.  */
+      return (!TREE_STATIC (expr)
+	      && !DECL_EXTERNAL (expr)
+	      && !DECL_HAS_VALUE_EXPR_P (expr)
+	      && !TREE_ADDRESSABLE (expr)
+	      && !TREE_THIS_VOLATILE (expr)
+	      && !flatten_modified_p (expr, fd));
+    case ADDR_EXPR:
+      return flatten_stable_lvalue_p (TREE_OPERAND (expr, 0), fd);
+    case POINTER_PLUS_EXPR:
+    case PLUS_EXPR:
+    case MINUS_EXPR:
+      return (flatten_stable_value_p (TREE_OPERAND (expr, 0), fd)
+	      && flatten_stable_value_p (TREE_OPERAND (expr, 1), fd));
+    case OBJ_TYPE_REF:
+      /* The dynamic type of the object is not going to change.  */
+      return flatten_stable_value_p (OBJ_TYPE_REF_OBJECT (expr), fd);
+    }
 }
 
-/* Return true if a copy of a value with TYPE can be used in place of the
-   expression that produced it.  */
+/* Likewise, but EXPR is an lvalue; return true if it will still refer to the
+   same object.  */
 
 static bool
-flatten_copyable_type_p (tree type)
+flatten_stable_lvalue_p (tree expr, coro_flatten_data *fd)
 {
-  return ((SCALAR_TYPE_P (type) && !TYPE_PTRMEMFUNC_P (type))
-	  || VECTOR_TYPE_P (type)
-	  || TYPE_REF_P (type));
+  switch (TREE_CODE (expr))
+    {
+    default:
+      return false;
+    case VAR_DECL:
+    case PARM_DECL:
+    case RESULT_DECL:
+    case FUNCTION_DECL:
+    case CONST_DECL:
+    case STRING_CST:
+      return true;
+    CASE_CONVERT:
+    case NON_LVALUE_EXPR:
+    case VIEW_CONVERT_EXPR:
+    case COMPONENT_REF:
+    case REALPART_EXPR:
+    case IMAGPART_EXPR:
+    case BIT_FIELD_REF:
+      return flatten_stable_lvalue_p (TREE_OPERAND (expr, 0), fd);
+    case ARRAY_REF:
+      return (flatten_stable_lvalue_p (TREE_OPERAND (expr, 0), fd)
+	      && flatten_stable_value_p (TREE_OPERAND (expr, 1), fd));
+    case INDIRECT_REF:
+      return flatten_stable_value_p (TREE_OPERAND (expr, 0), fd);
+    }
+}
+
+/* *EXPR_P is a SAVE_EXPR that is part of the node being worked on, which is
+   about to be evaluated for the first time.  The gimplifier would keep the
+   value in a temporary for any later evaluation, but in our case there could
+   be a suspension before that; so use a variable (that will be placed in
+   the frame) instead.  Returns false if we do not know how to do this.  */
+
+static bool
+flatten_promote_save_expr (tree *expr_p, coro_flatten_data *fd)
+{
+  tree expr = *expr_p;
+  tree type = TREE_TYPE (expr);
+  if (!flatten_save_expr_p (expr))
+    return false;
+  tree init = TREE_OPERAND (expr, 0);
+  tree var = NULL_TREE;
+  tree repl = void_node;
+  if (!VOID_TYPE_P (type))
+    {
+      repl = var = coro_build_flatten_var (fd, "Sv", type);
+      init = cp_build_init_expr (cp_expr_loc_or_input_loc (expr), var, init);
+    }
+  proxy_replace pr = {expr, repl};
+  cp_walk_tree (&fd->n->init, replace_proxy, &pr, NULL);
+  for (coro_later_uses *l = fd->later; l; l = l->next)
+    cp_walk_tree (l->expr, replace_proxy, &pr, NULL);
+  flatten_insert_node (fd, var, init);
+  return true;
 }
 
 /* *EXPR_P is a conditional expression that is part of the node being worked
@@ -3290,10 +3589,14 @@ flatten_hoist_cond (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
       flatten_insert_node (fd, NULL_TREE, expr);
       return true;
     }
-  if (!lvalue_p && flatten_copyable_type_p (type))
+  if (flatten_copyable_type_p (type) && (!lvalue_p || !glvalue_p (expr)))
     {
-      tree var = coro_build_flatten_var (fd, "Cv", type);
-      *expr_p = var;
+      /* When the arms are bit-fields the variable needs to have the declared
+	 type (and the values of the arms are converted to that when we expand
+	 the conditional).  */
+      tree var_type = unlowered_expr_type (expr);
+      tree var = coro_build_flatten_var (fd, "Cv", var_type);
+      *expr_p = var_type == type ? var : build_nop (type, var);
       flatten_insert_node (fd, var, cp_build_init_expr (loc, var, expr));
       return true;
     }
@@ -3350,14 +3653,28 @@ flatten_spill (tree *expr_p, coro_flatten_data *fd, bool lvalue_p, bool strict)
     return;
 
   tree type = TREE_TYPE (expr);
-  bool copyable = !lvalue_p && type && flatten_copyable_type_p (type);
-  if (!TREE_SIDE_EFFECTS (expr) && !needs_flatten_p (expr, fd->temps_used))
+  bool needs_flatten = needs_flatten_p (expr, fd->temps_used);
+  if (!TREE_SIDE_EFFECTS (expr) && !needs_flatten)
     {
       /* There are no side-effects to be sequenced, but if the order of
 	 evaluation is specified, we must still read any value that could
-	 be changed while we are suspended.  */
-      if (!strict || !copyable || flatten_stable_value_p (expr))
+	 be changed while we are suspended, or by something from the later
+	 part that we are going to evaluate in a node preceding this one.  */
+      if (!strict)
 	return;
+      if (lvalue_p
+	  ? flatten_stable_lvalue_p (expr, fd)
+	  : flatten_stable_value_p (expr, fd))
+	return;
+    }
+
+  if (find_placeholders (expr))
+    {
+      /* This refers to the object that is being initialized by some
+	 enclosing expression, so it can only be evaluated in place.  */
+      if (needs_flatten)
+	flatten_unordered (expr_p, fd);
+      return;
     }
 
   if (tmp_target_expr_p (expr)
@@ -3376,11 +3693,13 @@ flatten_spill (tree *expr_p, coro_flatten_data *fd, bool lvalue_p, bool strict)
       return;
     }
 
-  if (copyable)
+  if (flatten_copyable_type_p (type) && (!lvalue_p || !glvalue_p (expr)))
     {
-      tree var = coro_build_flatten_var (fd, "Sv", type);
-      *expr_p = var;
-      flatten_insert_node (fd, var, cp_build_init_expr (loc, var, expr));
+      /* A bit-field has to be widened to its declared type.  */
+      tree init = convert_bitfield_to_declared_type (expr);
+      tree var = coro_build_flatten_var (fd, "Sv", TREE_TYPE (init));
+      *expr_p = TREE_TYPE (init) == type ? var : build_nop (type, var);
+      flatten_insert_node (fd, var, cp_build_init_expr (loc, var, init));
       return;
     }
 
@@ -3389,15 +3708,13 @@ flatten_spill (tree *expr_p, coro_flatten_data *fd, bool lvalue_p, bool strict)
   switch (TREE_CODE (expr))
     {
     default:
-      /* We do not know how to pre-evaluate this, so leave it in place.  */
+      /* We do not know how to pre-evaluate this, so it is left in place.  */
+      if (needs_flatten)
+	flatten_unordered (expr_p, fd);
       break;
-    case TRUTH_ANDIF_EXPR:
-    case TRUTH_ORIF_EXPR:
-      if (!flatten_truth_if_to_cond (expr_p, fd))
-	break;
-      /* FALLTHROUGH */
     case COND_EXPR:
-      flatten_hoist_cond (expr_p, fd, lvalue_p);
+      if (!flatten_hoist_cond (expr_p, fd, lvalue_p) && needs_flatten)
+	flatten_unordered (expr_p, fd);
       break;
     case COMPOUND_EXPR:
       {
@@ -3406,10 +3723,6 @@ flatten_spill (tree *expr_p, coro_flatten_data *fd, bool lvalue_p, bool strict)
 	flatten_insert_node (fd, NULL_TREE, first);
 	flatten_spill (expr_p, fd, lvalue_p, strict);
       }
-      break;
-    case CLEANUP_POINT_EXPR:
-      *expr_p = TREE_OPERAND (expr, 0);
-      flatten_spill (expr_p, fd, lvalue_p, strict);
       break;
     CASE_CONVERT:
     case NON_LVALUE_EXPR:
@@ -3434,18 +3747,10 @@ flatten_spill (tree *expr_p, coro_flatten_data *fd, bool lvalue_p, bool strict)
    in the order that they will be evaluated; that part will be the first thing
    evaluated in the node that has side-effects.  Arrange that, for all but the
    last of the operands that need to be flattened, the evaluation takes place
-   in nodes preceding this one.  STRICT is true if the language specifies the
-   order of evaluation.  */
-
-struct coro_flatten_op
-{
-  tree *op;
-  bool lvalue_p;
-};
+   in nodes preceding this one.  */
 
 static void
-flatten_operands (vec<coro_flatten_op> &ops, coro_flatten_data *fd,
-		  bool strict)
+flatten_operands (vec<coro_flatten_op> &ops, coro_flatten_data *fd)
 {
   unsigned last = ops.length ();
   for (unsigned i = ops.length (); i > 0; --i)
@@ -3456,9 +3761,118 @@ flatten_operands (vec<coro_flatten_op> &ops, coro_flatten_data *fd,
       }
   if (last == ops.length ())
     return;
+  /* Any of the operands up to LAST can have something moved to a preceding
+     node.  */
+  vec<coro_flatten_op> *save_ops = fd->hoist_ops;
+  unsigned save_first = fd->hoist_first;
+  unsigned save_last = fd->hoist_last;
+  fd->hoist_ops = &ops;
+  fd->hoist_last = last;
   for (unsigned i = 0; i < last; ++i)
-    flatten_spill (ops[i].op, fd, ops[i].lvalue_p, strict);
-  flatten_expr (ops[last].op, fd, ops[last].lvalue_p);
+    {
+      fd->hoist_first = i + 1;
+      flatten_spill (ops[i].op, fd, ops[i].lvalue_p, ops[i].strict);
+    }
+  fd->hoist_ops = save_ops;
+  fd->hoist_first = save_first;
+  fd->hoist_last = save_last;
+  /* The last one can be evaluated in place, so long as there is nothing
+     that might then be evaluated in the middle of an await expression (the
+     order in which the operands of this node are evaluated is determined
+     later, and need not be the one given by OPS when the language leaves it
+     unspecified).  */
+  bool in_place = true;
+  for (unsigned i = last + 1; i < ops.length (); ++i)
+    if (*ops[i].op && !TYPE_P (*ops[i].op) && TREE_SIDE_EFFECTS (*ops[i].op))
+      in_place = false;
+  if (in_place)
+    flatten_expr (ops[last].op, fd, ops[last].lvalue_p);
+  else
+    {
+      fd->hoist_ops = NULL;
+      flatten_spill (ops[last].op, fd, ops[last].lvalue_p, false);
+      fd->hoist_ops = save_ops;
+    }
+}
+
+/* LIST is a list of statements.  Return true if we can flatten them, as
+   parts of the full expression that contains LIST, in which case the
+   statements are added to STMTS.  The front end generates such lists to
+   initialize the members of an aggregate or the elements of an array
+   (see split_nonconstant_init and build_vec_init).  We cannot handle the
+   general case of a statement expression written by the user, where the
+   await expressions can be inside nested statements.  */
+
+static bool
+flatten_stmt_list_p (tree list, vec<tree> &stmts)
+{
+  for (tree stmt : tsi_range (list))
+    {
+      if (TREE_CODE (stmt) == STATEMENT_LIST
+	  && (!TREE_TYPE (stmt) || VOID_TYPE_P (TREE_TYPE (stmt))))
+	{
+	  if (!flatten_stmt_list_p (stmt, stmts))
+	    return false;
+	  continue;
+	}
+      if (flatten_opaque_stmt_p (stmt)
+	  && cp_walk_tree (&stmt, find_any_await, nullptr, NULL))
+	return false;
+      stmts.safe_push (stmt);
+    }
+  return true;
+}
+
+/* STMTS are statements that are evaluated, in order, before anything in the
+   node we are working on; they are part of the same full expression (so that
+   the lifetime of any temporary in them extends to the end of that).  Insert
+   a node for each of them and flatten it.  */
+
+static void
+flatten_insert_stmts (coro_flatten_data *fd, vec<tree> &stmts)
+{
+  unsigned len = stmts.length ();
+  if (len == 0)
+    return;
+  auto_vec<var_nest_node *, 16> nodes (len);
+  auto_vec<coro_later_uses, 16> later (len + 1);
+  later.quick_grow (len + 1);
+  for (unsigned i = 0; i < len; ++i)
+    {
+      nodes.quick_push (new var_nest_node (NULL_TREE, stmts[i], fd->n->prev,
+					   fd->n));
+      later[i] = { &nodes[i]->init, &later[i + 1] };
+    }
+  later[len] = { &fd->n->init, fd->later };
+  for (unsigned i = 0; i < len; ++i)
+    {
+      var_nest_node *node = nodes[i];
+      tree stmt = node->init;
+      if (TREE_CODE (stmt) == DECL_EXPR
+	  && fd->promoted->contains (DECL_EXPR_DECL (stmt)))
+	{
+	  /* A variable used by the following statements that does not belong
+	     to any scope (see coro_find_unscoped_decls); it has to be declared
+	     in the scope that we are going to make for the full expression
+	     (and so will be placed in the frame).  */
+	  node->var = DECL_EXPR_DECL (stmt);
+	  node->init = void_node;
+	  continue;
+	}
+      if (flatten_opaque_stmt_p (stmt))
+	{
+	  node->stmt_p = true;
+	  continue;
+	}
+      if (TREE_CODE (stmt) == EXPR_STMT)
+	stmt = EXPR_STMT_EXPR (stmt);
+      if (TREE_CODE (stmt) == CONVERT_EXPR
+	  && VOID_TYPE_P (TREE_TYPE (stmt)))
+	stmt = TREE_OPERAND (stmt, 0);
+      STRIP_NOPS (stmt);
+      node->init = stmt;
+      flatten_await_stmt (node, fd->promoted, fd->temps_used, &later[i + 1]);
+    }
 }
 
 /* *EXPR_P is part of the node being worked on that contains something we do
@@ -3485,6 +3899,57 @@ flatten_unordered (tree *expr_p, coro_flatten_data *fd)
     }
 }
 
+/* EXPR is a call; add the callee and the arguments to OPS in the order that
+   they are evaluated (see cp_gimplify_expr).  */
+
+static void
+flatten_call_operands (tree expr, vec<coro_flatten_op> &ops)
+{
+  bool aggr_init = TREE_CODE (expr) == AGGR_INIT_EXPR;
+  tree *fn_p = aggr_init ? &AGGR_INIT_EXPR_FN (expr) : &CALL_EXPR_FN (expr);
+  unsigned nargs
+    = aggr_init ? aggr_init_expr_nargs (expr) : call_expr_nargs (expr);
+  auto arg_p = [&] (unsigned i)
+    {
+      return (aggr_init
+	      ? &AGGR_INIT_EXPR_ARG (expr, i) : &CALL_EXPR_ARG (expr, i));
+    };
+  bool operator_syntax = CALL_EXPR_OPERATOR_SYNTAX (expr);
+  /* The expression that designates the function is sequenced before the
+     arguments.  */
+  if (*fn_p)
+    ops.safe_push ({ fn_p, false,
+		     flag_strong_eval_order == 2 && !operator_syntax });
+  if (CALL_EXPR_REVERSE_ARGS (expr))
+    /* An assignment operator; the RHS is evaluated first.  */
+    for (unsigned i = nargs; i > 0; --i)
+      ops.safe_push ({ arg_p (i - 1), false, true });
+  else
+    {
+      /* For other operators the operands are evaluated left to right, as
+	 is the list of initializers when a constructor is called by a
+	 braced-init-list; otherwise the order of the arguments is not
+	 specified, except that the object argument of a member function
+	 is evaluated first.  */
+      bool ordered = CALL_EXPR_ORDERED_ARGS (expr);
+      bool object_first = false;
+      if (*fn_p && flag_strong_eval_order && !operator_syntax && nargs > 0)
+	{
+	  tree fntype = TREE_TYPE (*fn_p);
+	  if (INDIRECT_TYPE_P (fntype))
+	    fntype = TREE_TYPE (fntype);
+	  tree decl = (aggr_init
+		       ? NULL_TREE : cp_get_callee_fndecl_nofold (expr));
+	  object_first = (TREE_CODE (fntype) == METHOD_TYPE
+			  || (decl && DECL_LANG_SPECIFIC (decl)
+			      && DECL_XOBJ_MEMBER_FUNCTION_P (decl)));
+	}
+      for (unsigned i = 0; i < nargs; ++i)
+	ops.safe_push ({ arg_p (i), false,
+			 ordered || (i == 0 && object_first) });
+    }
+}
+
 /* *EXPR_P is part of the node being worked on, and it will be the first
    thing evaluated in the node that has side-effects.  LVALUE_P is true if it
    is used as an lvalue.
@@ -3503,7 +3968,6 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
     return;
 
   auto_vec<coro_flatten_op, 8> ops;
-  bool strict = false;
   switch (TREE_CODE (expr))
     {
     case CO_AWAIT_EXPR:
@@ -3515,6 +3979,13 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	  tree var = TREE_OPERAND (expr, 1);
 	  bool already_present = fd->promoted->add (var);
 	  gcc_checking_assert (!already_present);
+	  /* The original form of the operand is only kept for diagnostics,
+	     but it is still found by walk_tree.  Any await expression in it
+	     is going to be dealt with as part of the initializer, and must
+	     not be seen again (the two need not share it).  */
+	  if (cp_walk_tree (&TREE_OPERAND (expr, 0), find_any_await, NULL,
+			    NULL))
+	    TREE_OPERAND (expr, 0) = var;
 	  switch (TREE_CODE (init))
 	    {
 	      default: break;
@@ -3557,6 +4028,42 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
       flatten_expr (expr_p, fd, lvalue_p);
       return;
 
+    case SAVE_EXPR:
+      /* This is where the value is computed.  */
+      if (!flatten_promote_save_expr (expr_p, fd))
+	flatten_expr (&TREE_OPERAND (expr, 0), fd, false);
+      return;
+
+    case STATEMENT_LIST:
+      {
+	/* A list of statements that the compiler made to carry out part of
+	   the full expression.  If the list has a value, that is given by the
+	   last statement.  */
+	auto_vec<tree, 16> stmts;
+	if (!flatten_stmt_list_p (expr, stmts))
+	  {
+	    flatten_unordered (expr_p, fd);
+	    return;
+	  }
+	tree value = void_node;
+	if (TREE_TYPE (expr) && !VOID_TYPE_P (TREE_TYPE (expr)))
+	  {
+	    if (stmts.is_empty ()
+		|| flatten_opaque_stmt_p (stmts.last ())
+		|| !TREE_TYPE (stmts.last ())
+		|| VOID_TYPE_P (TREE_TYPE (stmts.last ())))
+	      {
+		flatten_unordered (expr_p, fd);
+		return;
+	      }
+	    value = stmts.pop ();
+	  }
+	*expr_p = value;
+	flatten_insert_stmts (fd, stmts);
+	flatten_expr (expr_p, fd, lvalue_p);
+	return;
+      }
+
     case COMPOUND_EXPR:
       if (needs_flatten_p (TREE_OPERAND (expr, 1), fd->temps_used))
 	{
@@ -3590,36 +4097,13 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
     case INIT_EXPR:
     case MODIFY_EXPR:
       /* The RHS is evaluated before the LHS.  */
-      ops.quick_push ({ &TREE_OPERAND (expr, 1), false });
-      ops.quick_push ({ &TREE_OPERAND (expr, 0), true });
-      strict = true;
+      ops.quick_push ({ &TREE_OPERAND (expr, 1), false, true });
+      ops.quick_push ({ &TREE_OPERAND (expr, 0), true, false });
       break;
 
     case CALL_EXPR:
-      {
-	if (CALL_EXPR_FN (expr))
-	  ops.safe_push ({ &CALL_EXPR_FN (expr), false });
-	unsigned nargs = call_expr_nargs (expr);
-	if (CALL_EXPR_REVERSE_ARGS (expr))
-	  for (unsigned i = nargs; i > 0; --i)
-	    ops.safe_push ({ &CALL_EXPR_ARG (expr, i - 1), false });
-	else
-	  for (unsigned i = 0; i < nargs; ++i)
-	    ops.safe_push ({ &CALL_EXPR_ARG (expr, i), false });
-      }
-      break;
-
     case AGGR_INIT_EXPR:
-      {
-	ops.safe_push ({ &AGGR_INIT_EXPR_FN (expr), false });
-	unsigned nargs = aggr_init_expr_nargs (expr);
-	if (CALL_EXPR_REVERSE_ARGS (expr))
-	  for (unsigned i = nargs; i > 0; --i)
-	    ops.safe_push ({ &AGGR_INIT_EXPR_ARG (expr, i - 1), false });
-	else
-	  for (unsigned i = 0; i < nargs; ++i)
-	    ops.safe_push ({ &AGGR_INIT_EXPR_ARG (expr, i), false });
-      }
+      flatten_call_operands (expr, ops);
       break;
 
     case CONSTRUCTOR:
@@ -3628,22 +4112,19 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	unsigned i;
 	constructor_elt *ce;
 	FOR_EACH_VEC_SAFE_ELT (CONSTRUCTOR_ELTS (expr), i, ce)
-	  ops.safe_push ({ &ce->value, false });
-	strict = true;
+	  ops.safe_push ({ &ce->value, false, true });
       }
       break;
 
     case LSHIFT_EXPR:
     case RSHIFT_EXPR:
-      strict = true;
-      ops.quick_push ({ &TREE_OPERAND (expr, 0), false });
-      ops.quick_push ({ &TREE_OPERAND (expr, 1), false });
+      ops.quick_push ({ &TREE_OPERAND (expr, 0), false, true });
+      ops.quick_push ({ &TREE_OPERAND (expr, 1), false, false });
       break;
 
     case ARRAY_REF:
-      strict = true;
-      ops.quick_push ({ &TREE_OPERAND (expr, 0), true });
-      ops.quick_push ({ &TREE_OPERAND (expr, 1), false });
+      ops.quick_push ({ &TREE_OPERAND (expr, 0), true, true });
+      ops.quick_push ({ &TREE_OPERAND (expr, 1), false, false });
       break;
 
     case ADDR_EXPR:
@@ -3655,15 +4136,15 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
     case REALPART_EXPR:
     case IMAGPART_EXPR:
     case BIT_FIELD_REF:
-      ops.quick_push ({ &TREE_OPERAND (expr, 0), true });
+      ops.quick_push ({ &TREE_OPERAND (expr, 0), true, false });
       for (int i = 1; i < TREE_OPERAND_LENGTH (expr); ++i)
-	ops.safe_push ({ &TREE_OPERAND (expr, i), false });
+	ops.safe_push ({ &TREE_OPERAND (expr, i), false, false });
       break;
 
     CASE_CONVERT:
     case NON_LVALUE_EXPR:
     case VIEW_CONVERT_EXPR:
-      ops.quick_push ({ &TREE_OPERAND (expr, 0), lvalue_p });
+      ops.quick_push ({ &TREE_OPERAND (expr, 0), lvalue_p, false });
       break;
 
     case TRUTH_AND_EXPR:
@@ -3675,7 +4156,7 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
     case OBJ_TYPE_REF:
     case EXPR_STMT:
       for (int i = 0; i < TREE_OPERAND_LENGTH (expr); ++i)
-	ops.safe_push ({ &TREE_OPERAND (expr, i), false });
+	ops.safe_push ({ &TREE_OPERAND (expr, i), false, false });
       break;
 
     default:
@@ -3684,7 +4165,7 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	  || COMPARISON_CLASS_P (expr)
 	  || REFERENCE_CLASS_P (expr))
 	for (int i = 0; i < TREE_OPERAND_LENGTH (expr); ++i)
-	  ops.safe_push ({ &TREE_OPERAND (expr, i), false });
+	  ops.safe_push ({ &TREE_OPERAND (expr, i), false, false });
       else
 	{
 	  /* Something where we do not know the evaluation order.  */
@@ -3693,7 +4174,47 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	}
       break;
     }
-  flatten_operands (ops, fd, strict);
+  flatten_operands (ops, fd);
+}
+
+/* Return true if we can initialize the object DEST by a series of statements
+   that each refer to it.  */
+
+static bool
+flatten_stable_dest_p (tree dest, hash_set<tree> *temps_used)
+{
+  return (!TREE_SIDE_EFFECTS (dest)
+	  && !needs_flatten_p (dest, temps_used)
+	  && !(VAR_P (dest) && DECL_INITIAL (dest)));
+}
+
+/* Return true if INIT, a CONSTRUCTOR that initializes DEST, should be split
+   into the initialization of the individual elements of DEST.  */
+
+static bool
+flatten_split_init_p (tree dest, tree init, hash_set<tree> *temps_used)
+{
+  tree type = TREE_TYPE (init);
+  if (!CLASS_TYPE_P (type) && TREE_CODE (type) != ARRAY_TYPE)
+    return false;
+  if (vla_type_p (type) || !COMPLETE_TYPE_P (type))
+    return false;
+  if (!flatten_stable_dest_p (dest, temps_used))
+    return false;
+  if (!needs_flatten_p (init, temps_used))
+    return false;
+  /* This is only needed when there is some element that we cannot evaluate
+     into a temporary ahead of time; because of its type, or because it refers
+     to the object being initialized.  */
+  for (constructor_elt &ce : CONSTRUCTOR_ELTS (init))
+    if (ce.value
+	&& TREE_TYPE (ce.value)
+	&& (TREE_SIDE_EFFECTS (ce.value)
+	    || needs_flatten_p (ce.value, temps_used))
+	&& (!flatten_copyable_type_p (TREE_TYPE (ce.value))
+	    || find_placeholders (ce.value)))
+      return true;
+  return false;
 }
 
 /* This is called for single statements from the co-await statement walker.
@@ -3712,13 +4233,22 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
     - the order of the nodes matches the order in which the language requires
       the original expression to be evaluated, with the evaluation of each
       await expression being indivisible with respect to other parts of the
-      original expression.  */
+      original expression.
+
+   Where we do not know how to do that for some part of the expression (see
+   flatten_unordered), its temporaries are still promoted but the await
+   expressions are left where they are; they will then be evaluated ahead of
+   everything else in the node.  */
 
 static void
 flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 		    hash_set<tree> *temps_used, coro_later_uses *later)
 {
   bool init_expr = false;
+  /* The value of the expression is not used.  */
+  while (TREE_CODE (n->init) == CONVERT_EXPR
+	 && VOID_TYPE_P (TREE_TYPE (n->init)))
+    n->init = TREE_OPERAND (n->init, 0);
   switch (TREE_CODE (n->init))
     {
       default: break;
@@ -3747,8 +4277,10 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  tree *rhs_p = &TREE_OPERAND (n->init, 1);
 	  tree slot = NULL_TREE;
 	  /* Temporaries are going to be promoted to variables that are
-	     cleaned up at the end of the statement.  */
-	  if (TREE_CODE (*rhs_p) == CLEANUP_POINT_EXPR)
+	     cleaned up at the end of the statement (unless this is a full
+	     expression without any suspension).  */
+	  if (TREE_CODE (*rhs_p) == CLEANUP_POINT_EXPR
+	      && needs_flatten_p (*rhs_p, temps_used))
 	    *rhs_p = TREE_OPERAND (*rhs_p, 0);
 	  /* When we are initializing from a temporary that will be elided,
 	     we need to look at what initializes that.  */
@@ -3774,13 +4306,69 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	      flatten_await_stmt (n, promoted, temps_used, later);
 	      return;
 	    }
+	  if (init_expr
+	      && TREE_CODE (old_expr) == VEC_INIT_EXPR
+	      && flatten_stable_dest_p (TREE_OPERAND (n->init, 0), temps_used)
+	      && needs_flatten_p (VEC_INIT_EXPR_INIT (old_expr), temps_used))
+	    {
+	      /* Likewise, for an array where the elements cannot all be
+		 initialized in the same way.  */
+	      tree dest = TREE_OPERAND (n->init, 0);
+	      if (slot)
+		{
+		  proxy_replace pr = {slot, dest};
+		  cp_walk_tree (rhs_p, replace_proxy, &pr, NULL);
+		}
+	      n->init = flatten_build_vec_init (dest, *rhs_p, promoted);
+	      flatten_await_stmt (n, promoted, temps_used, later);
+	      return;
+	    }
+	  if (init_expr
+	      && TREE_CODE (old_expr) == CONSTRUCTOR
+	      && flatten_split_init_p (TREE_OPERAND (n->init, 0), old_expr,
+				       temps_used))
+	    {
+	      /* The elements of an aggregate (or array) are initialized in
+		 order, and they are directly initialized by the expressions
+		 in the list (so that we cannot evaluate those into
+		 temporaries first).  Initialize the object one element at a
+		 time, in the same way as the front end does for a variable
+		 with a non-constant initializer.  If the initialization does
+		 not complete, the elements that have already been initialized
+		 will be cleaned up.  */
+	      tree dest = TREE_OPERAND (n->init, 0);
+	      if (slot)
+		{
+		  proxy_replace pr = {slot, dest};
+		  cp_walk_tree (rhs_p, replace_proxy, &pr, NULL);
+		}
+	      replace_placeholders (*rhs_p, dest);
+	      tree code = split_nonconstant_init (dest, *rhs_p);
+	      cp_walk_tree (&code, flatten_find_new_decls, promoted, NULL);
+	      if (VAR_P (dest) && DECL_INITIAL (dest))
+		{
+		  /* The parts of the initializer that did not need to be
+		     split out; this has to be done first.  */
+		  tree ie = cp_build_init_expr (dest, DECL_INITIAL (dest));
+		  DECL_INITIAL (dest) = NULL_TREE;
+		  code = build2 (COMPOUND_EXPR, void_type_node, ie, code);
+		}
+	      n->init = code;
+	      flatten_await_stmt (n, promoted, temps_used, later);
+	      return;
+	    }
 	  if (TREE_CODE (old_expr) != COND_EXPR
 	      || (!needs_flatten_p (COND_EXPR_THEN (old_expr), temps_used)
 		  && !needs_flatten_p (COND_EXPR_ELSE (old_expr), temps_used)))
 	    break;
 	  /* Reconstruct x = t ? y : z;
-	     as (void) t ? x = y : x = z;  */
+	     as (void) t ? x = y : x = z;
+	     which we can only do if X can be evaluated in each arm (and
+	     after the value to be assigned) without that making any
+	     difference.  */
 	  tree var = TREE_OPERAND (n->init, 0);
+	  if (TREE_SIDE_EFFECTS (var) || needs_flatten_p (var, temps_used))
+	    break;
 	  tree var_type = TREE_TYPE (var);
 	  tree cond = COND_EXPR_COND (old_expr);
 	  /* We are allowed a void type throw in one or both of the cond
@@ -3789,6 +4377,8 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  if (!VOID_TYPE_P (TREE_TYPE (then_cl)))
 	    {
 	      gcc_checking_assert (TREE_CODE (then_cl) != STATEMENT_LIST);
+	      /* The arms can be bit-fields that have a narrower type.  */
+	      then_cl = convert_bitfield_to_declared_type (then_cl);
 	      if (init_expr)
 		then_cl = cp_build_init_expr (var, then_cl);
 	      else
@@ -3798,6 +4388,7 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  if (!VOID_TYPE_P (TREE_TYPE (else_cl)))
 	    {
 	      gcc_checking_assert (TREE_CODE (else_cl) != STATEMENT_LIST);
+	      else_cl = convert_bitfield_to_declared_type (else_cl);
 	      if (init_expr)
 		else_cl = cp_build_init_expr (var, else_cl);
 	      else
@@ -3829,7 +4420,8 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  if (needs_flatten_p (cond, temps_used))
 	    {
 	      tree cond_type = TREE_TYPE (cond);
-	      coro_flatten_data fd = { n, promoted, temps_used, later };
+	      coro_flatten_data fd
+		= { n, promoted, temps_used, later, NULL, 0, 0 };
 	      tree cond_var = coro_build_flatten_var (&fd, "Cd", cond_type);
 	      gcc_checking_assert (!TYPE_NEEDS_CONSTRUCTING (cond_type));
 	      cond = cp_build_init_expr (cond_var, cond);
@@ -3855,13 +4447,83 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	break;
     }
 
-  coro_flatten_data fd = { n, promoted, temps_used, later };
+  coro_flatten_data fd = { n, promoted, temps_used, later, NULL, 0, 0 };
   flatten_expr (&n->init, &fd, false);
 }
 
-/* Helper for 'maybe_promote_temps'.
+/* Helpers for 'maybe_promote_temps'.  */
 
-   When we have a conditional expression which might embed await expressions
+/* Build a boolean variable that will be true when the cleanup for VAR has to
+   be run.  */
+
+static tree
+coro_build_guard_var (tree var)
+{
+  char *nam;
+  if (DECL_NAME (var))
+    nam = xasprintf ("%s_guard", IDENTIFIER_POINTER (DECL_NAME (var)));
+  else
+    nam = xasprintf ("D%u_guard", DECL_UID (var));
+  tree flag = build_lang_decl (VAR_DECL, get_identifier (nam),
+			       boolean_type_node);
+  free (nam);
+  DECL_ARTIFICIAL (flag) = true;
+  return flag;
+}
+
+/* Add the statement for node N to the current statement list; if SET_FLAG is
+   non-null, it is an expression to be evaluated on completion of that.  */
+
+static void
+coro_add_node_stmt (var_nest_node *n, tree set_flag = NULL_TREE)
+{
+  if (n->stmt_p)
+    add_stmt (n->init);
+  else if (n->init != void_node)
+    {
+      /* Since here we're synthetically processing code here, we've already
+	 emitted any Wunused-result warnings.  Below, however, we call
+	 finish_expr_stmt, which will convert its operand to void, and could
+	 result in such a diagnostic being emitted.  To avoid that, convert to
+	 void ahead of time.  */
+      tree init = convert_to_void (n->init, ICV_STATEMENT, tf_none);
+      if (set_flag)
+	{
+	  init = build2 (COMPOUND_EXPR, boolean_type_node, init, set_flag);
+	  set_flag = NULL_TREE;
+	}
+      finish_expr_stmt (init);
+    }
+  if (set_flag)
+    finish_expr_stmt (set_flag);
+}
+
+/* BODY is a list of statements that are in the scope of a cleanup, which
+   should only be run if GUARD is true.  Return a list that clears GUARD on
+   normal completion of BODY.  */
+
+static tree
+coro_add_guard_clear (tree body, tree guard)
+{
+  tree list = push_stmt_list ();
+  if (body)
+    add_stmt (body);
+  finish_expr_stmt (build2 (MODIFY_EXPR, boolean_type_node, guard,
+			    boolean_false_node));
+  return pop_stmt_list (list);
+}
+
+/* A variable that is initialized by one arm of a conditional.  */
+
+struct coro_cond_var
+{
+  tree var;
+  tree flag;	 /* Set when VAR has been initialized, if it has a cleanup.  */
+  tree cleanup;  /* The cleanup, if it is not the usual one for the type.  */
+  bool eh_only;  /* True if the cleanup is not run on normal completion.  */
+};
+
+/* When we have a conditional expression which might embed await expressions
    and/or promoted variables, we need to handle it appropriately.
 
    N is the first of a list of nodes that represent one arm of a conditional.
@@ -3870,45 +4532,33 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 
    The variables that are initialized by the nodes are appended to LIST; they
    cannot be wrapped in a regular cleanup, since they are only initialized if
-   the arm is executed.  For those that need a DTOR, we also create a guard
-   variable (recorded in MAP) that is set once the variable is initialized.  */
+   the arm is executed.  For those that need a cleanup, we also create a
+   guard variable that is set once the variable is initialized.  */
 
 static void
-handle_nested_conditionals (var_nest_node *n, vec<tree>& list,
-			    hash_map<tree, tree>& map)
+handle_nested_conditionals (var_nest_node *n, vec<coro_cond_var>& list)
 {
   do
     {
       tree set_flag = NULL_TREE;
-      if (n->var)
+      coro_cond_var cv = { n->var, NULL_TREE, n->cleanup, n->eh_only };
+      if (n->var
+	  && (cv.cleanup
+	      || TYPE_HAS_NONTRIVIAL_DESTRUCTOR (TREE_TYPE (n->var))))
 	{
-	  list.safe_push (n->var);
-	  if (TYPE_HAS_NONTRIVIAL_DESTRUCTOR (TREE_TYPE (n->var)))
-	    {
-	      bool existed;
-	      tree& flag = map.get_or_insert (n->var, &existed);
-	      gcc_checking_assert (!existed);
-	      /* We didn't see this var before and it needs a DTOR, so
-		 build a guard variable for it.  */
-	      char *nam
-		= xasprintf ("%s_guard",
-			     IDENTIFIER_POINTER (DECL_NAME (n->var)));
-	      flag = build_lang_decl (VAR_DECL, get_identifier (nam),
-				      boolean_type_node);
-	      free (nam);
-	      DECL_ARTIFICIAL (flag) = true;
-	      /* Once the variable is initialized we record that it is live
-		 (and the DTOR should be run at the scope exit).  */
-	      set_flag = cp_build_init_expr (flag, boolean_true_node);
-	    }
+	  /* This var needs a cleanup, so build a guard variable for it.
+	     Once the variable is initialized we record that it is live
+	     (and the cleanup should be run at the scope exit).  */
+	  cv.flag = coro_build_guard_var (n->var);
+	  set_flag = cp_build_init_expr (cv.flag, boolean_true_node);
 	}
       if (n->then_cl)
 	{
 	  tree new_then = push_stmt_list ();
-	  handle_nested_conditionals (n->then_cl, list, map);
+	  handle_nested_conditionals (n->then_cl, list);
 	  new_then = pop_stmt_list (new_then);
 	  tree new_else = push_stmt_list ();
-	  handle_nested_conditionals (n->else_cl, list, map);
+	  handle_nested_conditionals (n->else_cl, list);
 	  new_else = pop_stmt_list (new_else);
 	  tree new_if
 	    = build4 (IF_STMT, void_type_node, COND_EXPR_COND (n->init),
@@ -3918,26 +4568,26 @@ handle_nested_conditionals (var_nest_node *n, vec<tree>& list,
 	    finish_expr_stmt (set_flag);
 	}
       else
-	{
-	  tree init = convert_to_void (n->init, ICV_STATEMENT, tf_none);
-	  if (set_flag)
-	    init = build2 (COMPOUND_EXPR, boolean_type_node, init, set_flag);
-	  finish_expr_stmt (init);
-	}
+	coro_add_node_stmt (n, set_flag);
+      /* The cleanups are going to be run in the reverse of the order of
+	 LIST; when the variable is initialized by a conditional, that is
+	 done after anything declared in the arms.  */
+      if (n->var)
+	list.safe_push (cv);
       var_nest_node *old = n;
       n = n->next;
       delete old;
     } while (n);
 }
 
-/* Helper for 'maybe_promote_temps'.
-
-   N is a node that represents a conditional expression where the arms need
+/* N is a node that represents a conditional expression where the arms need
    to be executed conditionally (they contain await expressions or promoted
    variables).  Add an if statement for it to the current statement list and
    return a list of the guarded cleanups for the variables that are
    initialized by the arms (innermost first); the variables are declared and
-   added to VLIST.
+   added to VLIST.  Each entry in CLEANUPS is three trees; the cleanup, the
+   variable and (if the cleanup is not to be run on normal completion) the
+   guard.
 
    The lifetime of a temporary created in one of the arms extends until the
    end of the full expression that contains the conditional, so the cleanups
@@ -3946,54 +4596,97 @@ handle_nested_conditionals (var_nest_node *n, vec<tree>& list,
 static void
 process_conditional (var_nest_node *n, tree& vlist, vec<tree>& cleanups)
 {
-  hash_map<tree, tree> var_flags;
-  auto_vec<tree> var_list;
+  auto_vec<coro_cond_var> var_list;
   tree new_then = push_stmt_list ();
-  handle_nested_conditionals (n->then_cl, var_list, var_flags);
+  handle_nested_conditionals (n->then_cl, var_list);
   new_then = pop_stmt_list (new_then);
   tree new_else = push_stmt_list ();
-  handle_nested_conditionals (n->else_cl, var_list, var_flags);
+  handle_nested_conditionals (n->else_cl, var_list);
   new_else = pop_stmt_list (new_else);
   /* Declare the vars.  There are two loops so that the boolean flags are
      grouped in the frame.  */
   for (unsigned i = 0; i < var_list.length(); i++)
     {
-      tree var = var_list[i];
+      tree var = var_list[i].var;
       DECL_CHAIN (var) = vlist;
       vlist = var;
       add_decl_expr (var);
     }
-  /* Define the guard flags for variables that need a DTOR.  */
+  /* Define the guard flags for variables that need a cleanup.  */
   for (unsigned i = 0; i < var_list.length(); i++)
-    {
-      tree *flag = var_flags.get (var_list[i]);
-      if (flag)
-	{
-	  DECL_INITIAL (*flag) = boolean_false_node;
-	  DECL_CHAIN (*flag) = vlist;
-	  vlist = *flag;
-	  add_decl_expr (*flag);
-	}
-    }
+    if (tree flag = var_list[i].flag)
+      {
+	DECL_INITIAL (flag) = boolean_false_node;
+	DECL_CHAIN (flag) = vlist;
+	vlist = flag;
+	add_decl_expr (flag);
+      }
   tree new_if
     = build4 (IF_STMT, void_type_node, COND_EXPR_COND (n->init),
 	      new_then, new_else, NULL_TREE);
   add_stmt (new_if);
-  /* Build a set of conditional DTORs.  */
+  /* Build a set of conditional cleanups.  */
   while (!var_list.is_empty())
     {
-      tree var = var_list.pop ();
-      tree *flag = var_flags.get (var);
-      if (!flag)
+      coro_cond_var cv = var_list.pop ();
+      if (!cv.flag)
 	continue;
-      if (tree cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error))
+      tree cleanup = cv.cleanup;
+      if (!cleanup)
+	cleanup = cxx_maybe_build_cleanup (cv.var, tf_warning_or_error);
+      if (cleanup)
 	{
-	  cleanup = build3 (COND_EXPR, void_type_node, *flag, cleanup,
+	  cleanup = build3 (COND_EXPR, void_type_node, cv.flag, cleanup,
 			    void_node);
 	  cleanups.safe_push (cleanup);
-	  cleanups.safe_push (var);
+	  cleanups.safe_push (cv.var);
+	  cleanups.safe_push (cv.eh_only ? cv.flag : NULL_TREE);
 	}
     }
+}
+
+/* Data for coro_find_unscoped_decls.  */
+
+struct coro_unscoped_decls
+{
+  vec<tree, va_gc> *bind_stack;	/* The scopes that enclose the statement.  */
+  hash_set<tree> *scoped;	/* The variables that belong to those.  */
+  hash_set<tree> *unscoped;	/* The variables that we find.  */
+};
+
+/* tree-walk callback to find variables that are declared by a statement but
+   do not belong to any scope.  These are temporaries made by the compiler
+   that are only used within the statement; for example, the pointer to the
+   element being initialized by build_vec_init.  That is OK when the whole
+   statement is evaluated within one activation of a function, but in our
+   case there could be a suspension between the uses of such a variable.  */
+
+static tree
+coro_find_unscoped_decls (tree *stmt, int *do_subtree, void *d)
+{
+  coro_unscoped_decls *data = (coro_unscoped_decls *) d;
+  if (TYPE_P (*stmt) || TREE_CODE (*stmt) == BIND_EXPR)
+    {
+      /* Anything declared inside a nested scope should belong to it.  */
+      *do_subtree = 0;
+      return NULL_TREE;
+    }
+  if (TREE_CODE (*stmt) != DECL_EXPR)
+    return NULL_TREE;
+  *do_subtree = 0;
+  tree decl = DECL_EXPR_DECL (*stmt);
+  if (!VAR_P (decl) || TREE_STATIC (decl) || DECL_EXTERNAL (decl))
+    return NULL_TREE;
+  if (!data->scoped)
+    {
+      data->scoped = new hash_set<tree>;
+      for (tree bind : data->bind_stack)
+	for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
+	  data->scoped->add (v);
+    }
+  if (!data->scoped->contains (decl))
+    data->unscoped->add (decl);
+  return NULL_TREE;
 }
 
 /* Given *STMT, that contains at least one await expression.
@@ -4040,6 +4733,11 @@ maybe_promote_temps (tree *stmt, void *d)
   /* Check to see we didn't promote one twice.  */
   hash_set<tree> promoted_vars;
   hash_set<tree> used_temps;
+  /* Any variable that is declared by the statement without belonging to a
+     scope is going to be declared in the one that we make.  */
+  coro_unscoped_decls unscoped = { awpts->bind_stack, NULL, &promoted_vars };
+  cp_walk_tree (&root->init, coro_find_unscoped_decls, &unscoped, NULL);
+  delete unscoped.scoped;
   flatten_await_stmt (root, &promoted_vars, &used_temps, NULL);
 
   gcc_checking_assert (root->next == NULL);
@@ -4057,20 +4755,36 @@ maybe_promote_temps (tree *stmt, void *d)
 	 and initialize it.  When there's no promoted variable, we just need
 	 to run the initializer.
 	 If the initializer is a conditional expression, we need to collect
-	 and declare any promoted variables nested within it.  DTORs for such
-	 variables must be run conditionally too.
-
-	 Since here we're synthetically processing code here, we've already
-	 emitted any Wunused-result warnings.  Below, however, we call
-	 finish_expr_stmt, which will convert its operand to void, and could
-	 result in such a diagnostic being emitted.  To avoid that, convert to
-	 void ahead of time.  */
+	 and declare any promoted variables nested within it.  Cleanups for
+	 such variables must be run conditionally too.  */
       tree var = t->var;
+      tree cleanup = NULL_TREE;
+      tree guard = NULL_TREE;
       if (var)
 	{
 	  DECL_CHAIN (var) = vlist;
 	  vlist = var;
 	  add_decl_expr (var);
+	  cleanup = t->cleanup;
+	  if (!cleanup)
+	    cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error);
+	  else if (t->eh_only)
+	    {
+	      /* This cleanup is not to be run when the statements that follow
+		 complete normally.  It has to be run if they throw, but also
+		 if the coroutine is destroyed while it is suspended at one of
+		 them; so we use a regular cleanup, with a guard that we clear
+		 on normal completion.  */
+	      if (!expr_list)
+		cleanup = NULL_TREE;
+	      else
+		{
+		  guard = coro_build_guard_var (var);
+		  DECL_CHAIN (guard) = vlist;
+		  vlist = guard;
+		  add_decl_expr (guard);
+		}
+	    }
 	}
       auto_vec<tree> cond_cleanups;
       tree cond_list = NULL_TREE;
@@ -4084,10 +4798,14 @@ maybe_promote_temps (tree *stmt, void *d)
 	    cond_list = push_stmt_list ();
 	}
       else
-	finish_expr_stmt (convert_to_void (t->init, ICV_STATEMENT, tf_none));
-      tree cleanup = NULL_TREE;
-      if (var)
-	cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error);
+	coro_add_node_stmt (t);
+      if (guard)
+	{
+	  finish_expr_stmt (cp_build_init_expr (guard, boolean_true_node));
+	  expr_list = coro_add_guard_clear (expr_list, guard);
+	  cleanup = build3 (COND_EXPR, void_type_node, guard, cleanup,
+			    void_node);
+	}
       if (cleanup)
 	{
 	  tree cl = build_stmt (sloc, CLEANUP_STMT, expr_list, cleanup, var);
@@ -4112,9 +4830,13 @@ maybe_promote_temps (tree *stmt, void *d)
 	  tree body = NULL_TREE;
 	  append_to_statement_list_force (if_stmt, &body);
 	  append_to_statement_list (cond_list, &body);
-	  for (unsigned i = 0; i < cond_cleanups.length (); i += 2)
-	    body = build_stmt (sloc, CLEANUP_STMT, body, cond_cleanups[i],
-			       cond_cleanups[i + 1]);
+	  for (unsigned i = 0; i < cond_cleanups.length (); i += 3)
+	    {
+	      if (tree flag = cond_cleanups[i + 2])
+		body = coro_add_guard_clear (body, flag);
+	      body = build_stmt (sloc, CLEANUP_STMT, body, cond_cleanups[i],
+				 cond_cleanups[i + 1]);
+	    }
 	  add_stmt (body);
 	}
       expr_list = pop_stmt_list (new_list);
@@ -4412,6 +5134,24 @@ replace_continue (tree *stmt, int *do_subtree, void *d)
 	*do_subtree = 0;
 	return NULL_TREE;
     }
+}
+
+/* Return true if STMT is a list of statements that makes up one full
+   expression, that we are able to handle as a single statement.  This is
+   how the front end represents the initialization of an aggregate variable
+   by a list of expressions that are not all constant; the lifetime of any
+   temporary in those extends until the variable is completely initialized
+   (and there can be cleanups for the parts of the variable that have been
+   initialized so far).  */
+
+static bool
+coro_full_expr_stmt_list_p (tree stmt)
+{
+  if (TREE_CODE (stmt) != CLEANUP_POINT_EXPR
+      || TREE_CODE (TREE_OPERAND (stmt, 0)) != STATEMENT_LIST)
+    return false;
+  auto_vec<tree, 16> stmts;
+  return flatten_stmt_list_p (TREE_OPERAND (stmt, 0), stmts);
 }
 
 /* Tree walk callback to analyze, register and pre-process statements that
@@ -4746,7 +5486,7 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
 	  }
 	  break;
       }
-  else if (EXPR_P (expr))
+  else if (EXPR_P (expr) || coro_full_expr_stmt_list_p (*stmt))
     {
       hash_set<tree> visited;
       tree *await_ptr;
