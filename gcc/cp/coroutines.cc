@@ -41,10 +41,10 @@ along with GCC; see the file COPYING3.  If not see
 #include "cxx-pretty-print.h"
 
 /* Walk through the fields of the type TYP and print them to the pretty printer
-   PP.  */
+   PP.  NESTED is true for the aggregates nested in the coroutine frame.  */
 
 static void
-dump_record_fields (cxx_pretty_printer *pp, tree typ)
+dump_record_fields (cxx_pretty_printer *pp, tree typ, bool nested = false)
 {
   pp->type_id (typ);
   pp_newline_and_indent (pp, 2);
@@ -58,11 +58,23 @@ dump_record_fields (cxx_pretty_printer *pp, tree typ)
     {
       pp_newline_and_indent (pp, 0);
       pp->declaration (tmp);
+      /* Show the contents of the aggregates that we build to share the frame
+	 storage between scopes.  */
+      if (TREE_CODE (tmp) == FIELD_DECL && DECL_ARTIFICIAL (tmp)
+	  && CLASS_TYPE_P (TREE_TYPE (tmp)))
+	{
+	  pp_newline_and_indent (pp, 2);
+	  dump_record_fields (pp, TREE_TYPE (tmp), /*nested=*/true);
+	  pp_indentation (pp) -= 2;
+	}
     }
 
   pp_newline_and_indent (pp, -2);
   pp_right_brace (pp);
-  pp_newline_and_indent (pp, -2);
+  if (nested)
+    pp_indentation (pp) -= 2;
+  else
+    pp_newline_and_indent (pp, -2);
 }
 
 /* The lang-coro stream.  */
@@ -2034,6 +2046,27 @@ coro_build_frame_access_expr (tree coro_ref, tree member_id, bool preserve_ref,
   return expr;
 }
 
+/* Build an expression for the coroutine frame field FIELD of the frame
+   object FRAME.  The field can be nested in the aggregates that overlay the
+   storage of disjoint scopes, SCOPE_FIELDS maps each of those aggregate types
+   to the field that contains it.  */
+
+static tree
+coro_build_frame_field_ref (tree frame, tree field,
+			    hash_map<tree, tree> *scope_fields)
+{
+  tree ctx = DECL_CONTEXT (field);
+  if (ctx != TYPE_MAIN_VARIANT (TREE_TYPE (frame)))
+    {
+      tree *outer = scope_fields->get (ctx);
+      gcc_checking_assert (outer);
+      frame = coro_build_frame_field_ref (frame, *outer, scope_fields);
+    }
+  return build_class_member_access_expr (frame, field, NULL_TREE,
+					 /*preserve_reference=*/true,
+					 tf_warning_or_error);
+}
+
 /* Helpers to build an artificial var, with location LOC, NAME and TYPE, in
    CTX, and with initializer INIT.  */
 
@@ -2608,6 +2641,7 @@ struct local_vars_transform
   tree coro_frame_type;
   location_t loc;
   hash_map<tree, local_var_info> *local_var_uses;
+  hash_map<tree, tree> *frame_scope_fields;
 };
 
 static tree
@@ -2641,9 +2675,9 @@ transform_local_var_uses (tree *stmt, int *do_subtree, void *d)
 	  if (local_var.field_id == NULL_TREE)
 	    continue; /* Wasn't used.  */
 	  tree fld_idx
-	    = coro_build_frame_access_expr (lvd->actor_frame,
-					    local_var.field_id, true,
-					    tf_warning_or_error);
+	    = coro_build_frame_field_ref (lvd->actor_frame,
+					  local_var.field_decl,
+					  lvd->frame_scope_fields);
 	  local_var.field_idx = fld_idx;
 	  SET_DECL_VALUE_EXPR (lvar, fld_idx);
 	  DECL_HAS_VALUE_EXPR_P (lvar) = true;
@@ -2679,6 +2713,7 @@ build_coroutine_frame_delete_expr (tree, tree, tree, location_t);
 static void
 build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 		tree orig, hash_map<tree, local_var_info> *local_var_uses,
+		hash_map<tree, tree> *frame_scope_fields,
 		hash_map<tree, suspend_point_info> *suspend_points,
 		vec<tree> *param_dtor_list,
 		tree resume_idx_var, tree actor_hold, unsigned body_count,
@@ -2748,7 +2783,8 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 
   /* Re-write local vars, similarly.  */
   local_vars_transform xform_vars_data
-    = {actor, actor_frame, coro_frame_type, loc, local_var_uses};
+    = {actor, actor_frame, coro_frame_type, loc, local_var_uses,
+       frame_scope_fields};
   cp_walk_tree (&fnbody, transform_local_var_uses, &xform_vars_data, NULL);
   tree rat = coro_build_frame_access_expr (actor_frame, coro_resume_index_id,
 					   false, tf_warning_or_error);
@@ -5817,26 +5853,78 @@ coro_make_frame_entry (tree *field_list, const char *name, tree fld_type,
   return id;
 }
 
-/* A tree-walk callback that processes one bind expression noting local
-   variables, and making a coroutine frame slot available for those that
-   need it, so that they can be 'promoted' across suspension points.  */
+static tree register_local_var_uses (tree *, int *, void *);
 
-static tree
-register_local_var_uses (tree *stmt, int *do_subtree, void *d)
+/* If STMT is a loop whose condition declares a variable, return a pointer to
+   its COND_PREP, the BIND_EXPR with that declaration.  genericize_c_loop
+   will move the parts of the loop that INNER is set to point to into that
+   BIND_EXPR; OUTER is set to point to the other parts that can contain
+   statements.  */
+
+static tree *
+loop_cond_prep (tree stmt, vec<tree *> &inner, vec<tree *> &outer)
 {
-  if (TREE_CODE (*stmt) != BIND_EXPR)
-    return NULL_TREE;
+  switch (TREE_CODE (stmt))
+    {
+    case WHILE_STMT:
+      if (!WHILE_COND_PREP (stmt))
+	return NULL;
+      inner.safe_push (&WHILE_COND (stmt));
+      inner.safe_push (&WHILE_BODY (stmt));
+      return &WHILE_COND_PREP (stmt);
+    case FOR_STMT:
+      if (!FOR_COND_PREP (stmt))
+	return NULL;
+      outer.safe_push (&FOR_INIT_STMT (stmt));
+      outer.safe_push (&FOR_SCOPE (stmt));
+      inner.safe_push (&FOR_COND (stmt));
+      inner.safe_push (&FOR_EXPR (stmt));
+      inner.safe_push (&FOR_BODY (stmt));
+      return &FOR_COND_PREP (stmt);
+    default:
+      return NULL;
+    }
+}
 
-  local_vars_frame_data *lvd = (local_vars_frame_data *) d;
+/* Process the BIND_EXPR BIND for register_local_var_uses, with the data D.
+   INNER points to trees outside of BIND that will be moved into it.  */
 
+static void
+register_bind_scope (tree bind, vec<tree *> &inner,
+		     local_vars_frame_data *lvd)
+{
   /* As we enter a bind expression - record the vars there and then recurse.
      As we exit drop the nest depth.
      The bind index is a growing count of how many bind indices we've seen.
-     We build a space in the frame for each local var.  */
+     We build a space in the frame for each local var, these are recorded per
+     scope so that the frame can be laid out to mirror the scope nesting.  */
+
+  unsigned scope = lvd->scopes->length ();
+  if (lvd->bind_scopes->get (bind))
+    {
+      /* We have already processed this (shared) BIND_EXPR; do not share
+	 storage between scopes, since we do not know where it belongs.  */
+      lvd->shared_bind_p = true;
+      return;
+    }
+  lvd->bind_scopes->put (bind, scope);
+  coro_frame_scope new_scope
+    = {bind, NULL_TREE, lvd->nest_depth, lvd->bind_indx, lvd->cur_scope,
+       -1, -1, -1};
+  lvd->scopes->safe_push (new_scope);
+  if (lvd->cur_scope >= 0)
+    {
+      coro_frame_scope &parent = (*lvd->scopes)[lvd->cur_scope];
+      if (parent.last_child >= 0)
+	(*lvd->scopes)[parent.last_child].next_sibling = scope;
+      else
+	parent.first_child = scope;
+      parent.last_child = scope;
+    }
 
   tree lvar;
   unsigned serial = 0;
-  for (lvar = BIND_EXPR_VARS (*stmt); lvar != NULL; lvar = DECL_CHAIN (lvar))
+  for (lvar = BIND_EXPR_VARS (bind); lvar != NULL; lvar = DECL_CHAIN (lvar))
     {
       bool existed;
       local_var_info &local_var
@@ -5846,6 +5934,8 @@ register_local_var_uses (tree *stmt, int *do_subtree, void *d)
       tree lvtype = TREE_TYPE (lvar);
       local_var.frame_type = lvtype;
       local_var.field_idx = local_var.field_id = NULL_TREE;
+      local_var.field_decl = NULL_TREE;
+      local_var.scope = scope;
 
       /* Make sure that we only present vars to the tests below.  */
       if (TREE_CODE (lvar) != PARM_DECL
@@ -5910,20 +6000,267 @@ register_local_var_uses (tree *stmt, int *do_subtree, void *d)
 
       /* TODO: Figure out if we should build a local type that has any
 	 excess alignment or size from the original decl.  */
-      local_var.field_id = coro_make_frame_entry (lvd->field_list, buf,
+      tree *field_list = &(*lvd->scopes)[scope].fields;
+      local_var.field_id = coro_make_frame_entry (field_list, buf,
 						  lvtype, lvd->loc);
+      local_var.field_decl = *field_list;
       free (buf);
       /* We don't walk any of the local var sub-trees, they won't contain
 	 any bind exprs.  */
     }
   lvd->bind_indx++;
   lvd->nest_depth++;
+  lvd->cur_scope = scope;
   /* Ensure we only visit each expression once.  */
-  cp_walk_tree_without_duplicates (&BIND_EXPR_BODY (*stmt),
-				   register_local_var_uses, d);
-  *do_subtree = 0; /* We've done this.  */
+  cp_walk_tree_without_duplicates (&BIND_EXPR_BODY (bind),
+				   register_local_var_uses, lvd);
+  for (tree *t : inner)
+    cp_walk_tree_without_duplicates (t, register_local_var_uses, lvd);
+  lvd->cur_scope = (*lvd->scopes)[scope].parent;
   lvd->nest_depth--;
+}
+
+/* A tree-walk callback that processes one bind expression noting local
+   variables, and making a coroutine frame slot available for those that
+   need it, so that they can be 'promoted' across suspension points.  */
+
+static tree
+register_local_var_uses (tree *stmt, int *do_subtree, void *d)
+{
+  local_vars_frame_data *lvd = (local_vars_frame_data *) d;
+  auto_vec<tree *, 3> inner, outer;
+  if (TREE_CODE (*stmt) == BIND_EXPR)
+    register_bind_scope (*stmt, inner, lvd);
+  else if (tree *prep = loop_cond_prep (*stmt, inner, outer))
+    {
+      /* Treat the loop as nested in the scope of its condition variable,
+	 as it will be after genericization.  */
+      if (TREE_CODE (*prep) != BIND_EXPR)
+	return NULL_TREE; /* Unexpected, frame_scopes_disjoint_p will fail.  */
+      for (tree *t : outer)
+	cp_walk_tree_without_duplicates (t, register_local_var_uses, d);
+      register_bind_scope (*prep, inner, lvd);
+    }
+  else
+    return NULL_TREE;
+  *do_subtree = 0; /* We've done this.  */
   return NULL_TREE;
+}
+
+/* Data for checking that the frame variables of each scope are used only
+   within that scope.  */
+
+struct frame_scope_check_data
+{
+  vec<coro_frame_scope> *scopes;
+  hash_map<tree, unsigned> *bind_scopes;
+  hash_map<tree, local_var_info> *local_var_uses;
+  /* The scopes enclosing the current position of the walk, innermost
+     last.  */
+  auto_vec<int> open_scopes;
+  /* Indexed by scope, true if it is in OPEN_SCOPES.  */
+  auto_vec<bool> is_open;
+};
+
+static tree check_frame_scope_uses (tree *, int *, void *);
+
+/* Check the BIND_EXPR BIND for check_frame_scope_uses, with the data DATA.
+   INNER points to trees outside of BIND that will be moved into it.  */
+
+static tree
+check_frame_scope (tree bind, vec<tree *> &inner,
+		   frame_scope_check_data *data)
+{
+  /* A BIND_EXPR that occurs more than once (e.g. in a statement expression
+     in the operand of an await expression) is fine, as long as each
+     occurrence is in the same scope.  */
+  unsigned *s = data->bind_scopes->get (bind);
+  if (!s)
+    return bind;
+  int parent = data->open_scopes.is_empty () ? -1 : data->open_scopes.last ();
+  if ((*data->scopes)[*s].parent != parent)
+    return bind;
+  data->open_scopes.safe_push (*s);
+  data->is_open[*s] = true;
+  for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
+    if (VAR_P (v) && DECL_INITIAL (v))
+      if (tree r = cp_walk_tree (&DECL_INITIAL (v), check_frame_scope_uses,
+				 data, NULL))
+	return r;
+  if (tree r = cp_walk_tree (&BIND_EXPR_BODY (bind), check_frame_scope_uses,
+			     data, NULL))
+    return r;
+  for (tree *t : inner)
+    if (tree r = cp_walk_tree (t, check_frame_scope_uses, data, NULL))
+      return r;
+  data->is_open[*s] = false;
+  data->open_scopes.pop ();
+  return NULL_TREE;
+}
+
+/* A tree-walk callback that returns non-null if it finds a reference to a
+   frame variable outside of the scope that declares it, or a BIND_EXPR that
+   is not nested where register_local_var_uses found it (which can happen if
+   it is shared between two places in the tree).  */
+
+static tree
+check_frame_scope_uses (tree *stmt, int *do_subtree, void *d)
+{
+  frame_scope_check_data *data = (frame_scope_check_data *) d;
+  tree t = *stmt;
+
+  auto_vec<tree *, 3> inner, outer;
+  if (TREE_CODE (t) == BIND_EXPR)
+    {
+      *do_subtree = 0;
+      return check_frame_scope (t, inner, data);
+    }
+  if (tree *prep = loop_cond_prep (t, inner, outer))
+    {
+      if (TREE_CODE (*prep) != BIND_EXPR)
+	return t;
+      *do_subtree = 0;
+      for (tree *o : outer)
+	if (tree r = cp_walk_tree (o, check_frame_scope_uses, d, NULL))
+	  return r;
+      return check_frame_scope (*prep, inner, data);
+    }
+
+  if (VAR_P (t))
+    if (local_var_info *lv = data->local_var_uses->get (t))
+      {
+	if (lv->field_decl && !data->is_open[lv->scope])
+	  return t;
+	/* A reference to a structured binding or a capture proxy is a use of
+	   whatever its value expression refers to.  */
+	if ((lv->has_value_expr_p || lv->is_lambda_capture)
+	    && DECL_HAS_VALUE_EXPR_P (t))
+	  {
+	    tree dve = DECL_VALUE_EXPR (t);
+	    return cp_walk_tree (&dve, check_frame_scope_uses, d, NULL);
+	  }
+      }
+  return NULL_TREE;
+}
+
+/* Return true if the variables of each scope of the coroutine body are only
+   used inside that scope, and so the frame storage of scopes that are not
+   nested in each other can be shared.  */
+
+bool
+cp_coroutine_transform::frame_scopes_disjoint_p ()
+{
+  frame_scope_check_data data;
+  data.scopes = &frame_scopes;
+  data.bind_scopes = &bind_scopes;
+  data.local_var_uses = &local_var_uses;
+  data.is_open.safe_grow_cleared (frame_scopes.length ());
+  return !cp_walk_tree (&coroutine_body, check_frame_scope_uses, &data, NULL);
+}
+
+/* Build a struct or union (per TAG) to hold FIELDS, in that order, as part of
+   the coroutine frame; its name is made from PREFIX, DEPTH and BIND_INDX.
+   Return a new field of this type.  */
+
+tree
+cp_coroutine_transform::build_frame_scope_type (enum tag_types tag,
+						const char *prefix,
+						unsigned depth,
+						unsigned bind_indx,
+						vec<tree> &fields)
+{
+  char *buf = xasprintf ("Frame_%s_%u_%u", prefix, depth, bind_indx);
+  tree type = xref_tag (tag, get_fn_local_identifier (orig_fn_decl, buf));
+  free (buf);
+  DECL_CONTEXT (TYPE_NAME (type)) = DECL_CONTEXT (orig_fn_decl);
+  type = begin_class_definition (type);
+  /* finish_struct expects the fields in reverse order.  */
+  tree field_list = NULL_TREE;
+  for (tree field : fields)
+    {
+      DECL_CHAIN (field) = field_list;
+      field_list = field;
+    }
+  TYPE_FIELDS (type) = field_list;
+  TYPE_BINFO (type) = make_tree_binfo (0);
+  BINFO_OFFSET (TYPE_BINFO (type)) = size_zero_node;
+  BINFO_TYPE (TYPE_BINFO (type)) = type;
+  type = finish_struct (type, NULL_TREE);
+
+  buf = xasprintf ("_Coro_%s_%u_%u", prefix, depth, bind_indx);
+  tree field = build_decl (fn_start, FIELD_DECL, get_identifier (buf), type);
+  free (buf);
+  DECL_ARTIFICIAL (field) = true;
+  frame_scope_fields.put (type, field);
+  return field;
+}
+
+/* Append to FIELDS the frame fields for the variables of scope S and of the
+   scopes nested in it.  If OVERLAP, the storage of sibling scopes is shared,
+   by placing their fields in a union (with a struct for each scope that has
+   more than one field).  */
+
+void
+cp_coroutine_transform::layout_frame_scope (unsigned s, bool overlap,
+					    vec<tree> &fields)
+{
+  /* The fields of the scope's own vars come first, in declaration order.  */
+  auto_vec<tree> own;
+  for (tree f = frame_scopes[s].fields; f; f = DECL_CHAIN (f))
+    own.safe_push (f);
+  while (!own.is_empty ())
+    fields.safe_push (own.pop ());
+
+  if (!overlap)
+    {
+      for (int c = frame_scopes[s].first_child; c >= 0;
+	   c = frame_scopes[c].next_sibling)
+	layout_frame_scope (c, false, fields);
+      return;
+    }
+
+  /* Lay out each nested scope on its own, ignoring those without vars.  */
+  auto_vec<int> child_scopes;
+  auto_vec<vec<tree> > child_fields;
+  for (int c = frame_scopes[s].first_child; c >= 0;
+       c = frame_scopes[c].next_sibling)
+    {
+      vec<tree> cf = vNULL;
+      layout_frame_scope (c, true, cf);
+      if (cf.is_empty ())
+	continue;
+      child_scopes.safe_push (c);
+      child_fields.safe_push (cf);
+    }
+
+  if (child_fields.length () == 1)
+    /* Nothing to overlay.  */
+    fields.safe_splice (child_fields[0]);
+  else if (child_fields.length () > 1)
+    {
+      auto_vec<tree> members;
+      for (unsigned i = 0; i < child_fields.length (); i++)
+	{
+	  vec<tree> &cf = child_fields[i];
+	  /* A single field can go directly in the union, unless it is a
+	     reference.  */
+	  if (cf.length () == 1 && !TYPE_REF_P (TREE_TYPE (cf[0])))
+	    members.safe_push (cf[0]);
+	  else
+	    {
+	      coro_frame_scope &cs = frame_scopes[child_scopes[i]];
+	      members.safe_push (build_frame_scope_type (record_type, "scope",
+							 cs.depth,
+							 cs.bind_indx, cf));
+	    }
+	}
+      coro_frame_scope &ps = frame_scopes[s];
+      fields.safe_push (build_frame_scope_type (union_type, "union", ps.depth,
+						ps.bind_indx, members));
+    }
+
+  for (vec<tree> &cf : child_fields)
+    cf.release ();
 }
 
 /* Build, return FUNCTION_DECL node based on ORIG with a type FN_TYPE which has
@@ -7017,10 +7354,32 @@ cp_coroutine_transform::apply_transforms ()
   await_count = body_aw_points.await_number;
 
   /* Determine the fields for the coroutine state.  */
-  tree field_list = NULL_TREE;
-  local_vars_frame_data local_vars_data (&field_list, &local_var_uses);
+  local_vars_frame_data local_vars_data (&local_var_uses, &frame_scopes,
+					 &bind_scopes);
   cp_walk_tree_without_duplicates (&coroutine_body, register_local_var_uses,
 				   &local_vars_data);
+
+  /* Lay out the frame.  The fields for the outermost scope (that holds the
+     coroutine state, the promise and the parameter copies) come first, in
+     order.  The vars of scopes that are not nested in each other are never
+     live at the same time, so their storage is shared; this requires that
+     each var is only used within the BIND_EXPR that declares it, which we
+     check (the alternative is to keep all the fields separate).  Unions
+     with members that have non-trivial special member functions need
+     C++11.  */
+  bool overlap = (cxx_dialect >= cxx11 && !seen_error ()
+		  && !local_vars_data.shared_bind_p
+		  && frame_scopes_disjoint_p ());
+  auto_vec<tree> fields;
+  for (unsigned s = 0; s < frame_scopes.length (); s++)
+    if (frame_scopes[s].parent < 0)
+      layout_frame_scope (s, overlap, fields);
+  tree field_list = NULL_TREE;
+  for (tree field : fields)
+    {
+      DECL_CHAIN (field) = field_list;
+      field_list = field;
+    }
 
   /* Conservative computation of the coroutine frame content.  */
   frame_type = begin_class_definition (frame_type);
@@ -7045,7 +7404,8 @@ cp_coroutine_transform::finish_transforms ()
 
   current_function_decl = resumer;
   build_actor_fn (fn_start, frame_type, resumer, coroutine_body, orig_fn_decl,
-		  &local_var_uses, &suspend_points, &param_dtor_list,
+		  &local_var_uses, &frame_scope_fields, &suspend_points,
+		  &param_dtor_list,
 		  resume_idx_var, actor_ramp_hold, await_count, frame_size);
 
   current_function_decl = destroyer;
