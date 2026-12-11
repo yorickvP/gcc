@@ -1493,23 +1493,26 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
       /* If no viable functions are found, o is a.  */
       if (!o || o == error_mark_node)
 	o = a;
-      else if (flag_exceptions && suspend_kind == FINAL_SUSPEND_POINT)
+      else if (flag_exceptions && suspend_kind == FINAL_SUSPEND_POINT
+	       && o != a)
 	{
-	  /* We found an overload for co_await(), diagnose throwing cases.  */
-	  if (TREE_CODE (o) == TARGET_EXPR
-	      && coro_diagnose_throwing_final_aw_expr (o))
+	  /* We found an overload for co_await(), diagnose throwing cases;
+	     it might return a prvalue or a reference.  */
+	  if (coro_diagnose_throwing_final_aw_expr (o))
 	    return error_mark_node;
 
 	  /* We now know that the final suspend object is distinct from the
-	     final awaiter, so check for a non-throwing DTOR where needed.  */
-	  if (tree dummy = cxx_maybe_build_cleanup (a, tf_none))
-	    {
-	      if (CONVERT_EXPR_P (dummy))
-		dummy = TREE_OPERAND (dummy, 0);
-	      dummy = TREE_OPERAND (CALL_EXPR_FN (dummy), 0);
-	      if (coro_diagnose_throwing_fn (dummy))
-		return error_mark_node;
-	    }
+	     final awaiter, so check for a non-throwing DTOR where needed (if
+	     it is a temporary).  */
+	  if (TREE_CODE (a) == TARGET_EXPR)
+	    if (tree dummy = cxx_maybe_build_cleanup (a, tf_none))
+	      {
+		if (CONVERT_EXPR_P (dummy))
+		  dummy = TREE_OPERAND (dummy, 0);
+		dummy = TREE_OPERAND (CALL_EXPR_FN (dummy), 0);
+		if (coro_diagnose_throwing_fn (dummy))
+		  return error_mark_node;
+	      }
 	}
     }
   else
