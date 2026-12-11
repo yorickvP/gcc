@@ -2603,8 +2603,7 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 		tree orig, hash_map<tree, local_var_info> *local_var_uses,
 		hash_map<tree, suspend_point_info> *suspend_points,
 		vec<tree> *param_dtor_list,
-		tree resume_idx_var, unsigned body_count, tree frame_size,
-		bool inline_p)
+		tree resume_idx_var, unsigned body_count, tree frame_size)
 {
   verify_stmt_tree (fnbody);
   /* Some things we inherit from the original function.  */
@@ -2914,7 +2913,11 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 
   cfun->coroutine_component = 1;
   finish_function_body (stmt);
-  finish_function (inline_p);
+  /* This function was not started with SF_INCLASS_INLINE, so there is no
+     member template processing to undo here, even if the original function
+     is an in-class definition; doing so would pop a level belonging to an
+     enclosing function (c++/128084).  */
+  finish_function (/*inline_p=*/false);
 }
 
 /* The prototype 'destroy' function :
@@ -2923,7 +2926,7 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 
 static void
 build_destroy_fn (location_t loc, tree coro_frame_type, tree destroy,
-		  tree actor, bool inline_p)
+		  tree actor)
 {
   /* One param, the coro frame pointer.  */
   tree destr_fp = DECL_ARGUMENTS (destroy);
@@ -2959,7 +2962,9 @@ build_destroy_fn (location_t loc, tree coro_frame_type, tree destroy,
   gcc_checking_assert (cfun && current_function_decl);
   cfun->coroutine_component = 1;
   finish_function_body (dstr_stmt);
-  finish_function (inline_p);
+  /* As for the actor, we did not start this function with
+     SF_INCLASS_INLINE.  */
+  finish_function (/*inline_p=*/false);
 }
 
 /* Helper that returns an identifier for an appended extension to the
@@ -6970,10 +6975,10 @@ cp_coroutine_transform::finish_transforms ()
   current_function_decl = resumer;
   build_actor_fn (fn_start, frame_type, resumer, coroutine_body, orig_fn_decl,
 		  &local_var_uses, &suspend_points, &param_dtor_list,
-		  resume_idx_var, await_count, frame_size, inline_p);
+		  resume_idx_var, await_count, frame_size);
 
   current_function_decl = destroyer;
-  build_destroy_fn (fn_start, frame_type, destroyer, resumer, inline_p);
+  build_destroy_fn (fn_start, frame_type, destroyer, resumer);
 
   coro_maybe_dump_transformed_functions (resumer, destroyer);
 }
