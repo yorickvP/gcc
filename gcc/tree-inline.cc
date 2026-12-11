@@ -4637,6 +4637,11 @@ estimate_num_insns (gimple *stmt, eni_weights *weights)
     case GIMPLE_EH_FILTER:
       return estimate_num_insns_seq (gimple_eh_filter_failure (stmt), weights);
 
+    case GIMPLE_EH_MUST_NOT_THROW:
+      /* This becomes a call in a landing pad, that is only reached when an
+	 exception is thrown.  */
+      return 0;
+
     case GIMPLE_CATCH:
       return estimate_num_insns_seq (gimple_catch_handler (
 				       as_a <gcatch *> (stmt)),
