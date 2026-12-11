@@ -4289,12 +4289,12 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	  bool already_present = fd->promoted->add (var);
 	  gcc_checking_assert (!already_present);
 	  /* The original form of the operand is only kept for diagnostics,
-	     but it is still found by walk_tree.  Any await expression in it
-	     is going to be dealt with as part of the initializer, and must
-	     not be seen again (the two need not share it).  */
-	  if (cp_walk_tree (&TREE_OPERAND (expr, 0), find_any_await, NULL,
-			    NULL))
-	    TREE_OPERAND (expr, 0) = var;
+	     but it is still found by walk_tree.  The initializer is usually
+	     built from it without a copy, so it can share any await
+	     expression and any statement (of a statement-expression) in it;
+	     those are dealt with as part of the initializer and must not be
+	     seen again (c++/128525).  */
+	  TREE_OPERAND (expr, 0) = var;
 	  tree cleanup = NULL_TREE;
 	  switch (TREE_CODE (init))
 	    {
