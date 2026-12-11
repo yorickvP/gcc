@@ -115,6 +115,7 @@ private:
 
   /* Cached information about the transformed function.  */
   tree resume_idx_var = NULL_TREE;
+  tree actor_ramp_hold = NULL_TREE;
   tree fs_label = NULL_TREE;
   hash_map<tree, param_info> param_uses;
   hash_map<tree, suspend_point_info> suspend_points;

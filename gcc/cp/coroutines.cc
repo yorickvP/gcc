@@ -436,7 +436,8 @@ static GTY(()) tree coro_resume_index_id;
 static GTY(()) tree coro_self_handle_id;
 static GTY(()) tree coro_actor_continue_id;
 static GTY(()) tree coro_frame_i_a_r_c_id;
-static GTY(()) tree coro_frame_refcount_id;
+static GTY(()) tree coro_frame_ramp_hold_id;
+static GTY(()) tree coro_actor_ramp_hold_id;
 
 /* Create the identifiers used by the coroutines library interfaces and
    the implementation frame state.  */
@@ -474,7 +475,8 @@ coro_init_identifiers ()
   coro_resume_index_id = get_identifier ("_Coro_resume_index");
   coro_self_handle_id = get_identifier ("_Coro_self_handle");
   coro_actor_continue_id = get_identifier ("_Coro_actor_continue");
-  coro_frame_refcount_id = get_identifier ("_Coro_frame_refcount");
+  coro_frame_ramp_hold_id = get_identifier ("_Coro_ramp_hold");
+  coro_actor_ramp_hold_id = get_identifier ("_Coro_actor_ramp_hold");
 }
 
 /* Trees we only need to set up once.  */
@@ -2154,7 +2156,56 @@ struct coro_aw_data
   tree handle_type; /* Handle type for this coroutine...  */
   tree hfa_m;       /* ... and handle.from_address() for this.  */
   unsigned index;  /* This is our current resume index.  */
+  tree actor_hold; /* The actor's copy of the ramp hold pointer...  */
+  tree frame_hold; /* ... and the frame field.  */
 };
+
+/* The ramp is responsible for the persistent coroutine state (the promise,
+   the parameter copies and the frame itself) until the coroutine suspends
+   for the first time.  While it is, the _Coro_ramp_hold field of the frame
+   points to a flag in the ramp.  The actor takes a copy of that field when it
+   is entered (in a local variable, that is not part of the frame); so the
+   copy is non-null only in the call from the ramp.
+
+   When the coroutine is suspended, await_suspend may publish its handle, and
+   from then on the coroutine may be resumed or destroyed (perhaps on another
+   thread) while the ramp is still running; the ramp must not access the frame
+   after that.  So, before await_suspend is evaluated, the responsibility for
+   the state is handed over to the coroutine body: both the flag in the ramp
+   and the frame field are cleared.  This is done while only the current
+   thread can access the coroutine, so no synchronization is needed.
+
+   If, instead, the coroutine is resumed immediately (await_suspend returns
+   false or exits via an exception), nothing else may have accessed the
+   coroutine meanwhile, and the responsibility is given back to the ramp.
+   So, as long as the coroutine has not been suspended in the call from the
+   ramp (and only then), the ramp destroys the state when the call returns
+   normally or by an exception (except when the unhandled_exception method
+   exits via an exception, see wrap_original_function_body).
+
+   Build the code that hands the responsibility over to the body (if RECLAIM
+   is false) or back to the ramp (if RECLAIM is true).  ACTOR_HOLD is the
+   actor's copy of the pointer, FRAME_HOLD is the frame field.  */
+
+static tree
+coro_build_ramp_hold_transfer (location_t loc, tree actor_hold,
+			       tree frame_hold, bool reclaim)
+{
+  tree ptr_type = TREE_TYPE (actor_hold);
+  tree null_ptr = build_int_cst (ptr_type, 0);
+  tree flag = build1_loc (loc, INDIRECT_REF, boolean_type_node, actor_hold);
+  tree set_flag
+    = build2_loc (loc, MODIFY_EXPR, boolean_type_node, flag,
+		  reclaim ? boolean_true_node : boolean_false_node);
+  tree set_frame
+    = build2_loc (loc, MODIFY_EXPR, ptr_type, frame_hold,
+		  reclaim ? actor_hold : null_ptr);
+  tree both = build2_loc (loc, COMPOUND_EXPR, ptr_type, set_flag, set_frame);
+  tree cond = build2_loc (loc, NE_EXPR, boolean_type_node, actor_hold,
+			  null_ptr);
+  return build3_loc (loc, COND_EXPR, void_type_node, cond, both,
+		     build_empty_stmt (loc));
+}
 
 /* Lightweight search for the first await expression in tree-walk order.
    returns:
@@ -2299,6 +2350,18 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
     arg = hfa;
   }
 
+  /* The coroutine is now considered suspended, and await_suspend might
+     publish the handle; if the ramp is still responsible for the coroutine
+     state, hand that over to the body.  */
+  finish_expr_stmt (coro_build_ramp_hold_transfer (loc, data->actor_hold,
+						   data->frame_hold,
+						   /*reclaim=*/false));
+
+  /* If await_suspend exits via an exception, the coroutine is resumed; we
+     wrap its evaluation so that the ramp can be responsible for the state
+     again in that case.  */
+  tree susp_stmts = flag_exceptions ? push_stmt_list () : NULL_TREE;
+
   bool is_cont = false;
   /* NOTE: final suspend can't resume; the "resume" label in that case
      corresponds to implicit destruction.  */
@@ -2311,6 +2374,11 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
       tree restart_if = begin_if_stmt ();
       suspend = invert_truthvalue_loc (loc, suspend);
       finish_if_stmt_cond (suspend, restart_if);
+      /* We continue in the call from the ramp (if that is where we are), so
+	 the ramp can be responsible for the coroutine state again.  */
+      finish_expr_stmt (coro_build_ramp_hold_transfer (loc, data->actor_hold,
+						       data->frame_hold,
+						       /*reclaim=*/true));
       /* Resume - so restart the dispatcher, since we do not know if this
 	 coroutine was already resumed from within await_suspend.  We must
 	 exit this scope without cleanups.  */
@@ -2331,6 +2399,16 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
       r = cp_build_init_expr (loc, data->conthand, r);
       finish_expr_stmt (r);
       is_cont = true;
+    }
+
+  if (susp_stmts)
+    {
+      susp_stmts = pop_stmt_list (susp_stmts);
+      tree reclaim = coro_build_ramp_hold_transfer (loc, data->actor_hold,
+						    data->frame_hold,
+						    /*reclaim=*/true);
+      add_stmt (build2_loc (loc, TRY_CATCH_EXPR, void_type_node, susp_stmts,
+			    reclaim));
     }
 
   tree d_l = build_address (destroy_label);
@@ -2603,7 +2681,8 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 		tree orig, hash_map<tree, local_var_info> *local_var_uses,
 		hash_map<tree, suspend_point_info> *suspend_points,
 		vec<tree> *param_dtor_list,
-		tree resume_idx_var, unsigned body_count, tree frame_size)
+		tree resume_idx_var, tree actor_hold, unsigned body_count,
+		tree frame_size)
 {
   verify_stmt_tree (fnbody);
   /* Some things we inherit from the original function.  */
@@ -2631,6 +2710,7 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 						 void_coro_handle_type, actor,
 						 NULL_TREE);
 
+  DECL_CHAIN (continuation) = actor_hold;
   BIND_EXPR_VARS (actor_bind) = continuation;
   BLOCK_VARS (top_block) = BIND_EXPR_VARS (actor_bind) ;
 
@@ -2654,6 +2734,17 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
 
   /* Declare the continuation handle.  */
   add_decl_expr (continuation);
+
+  /* Take the actor's copy of the ramp hold pointer, see
+     coro_build_ramp_hold_transfer.  We can access the frame here, since
+     either we are called from the ramp, or the coroutine was suspended and
+     the handle has been passed to whoever is resuming or destroying it.  */
+  add_decl_expr (actor_hold);
+  tree frame_hold
+    = coro_build_frame_access_expr (actor_frame, coro_frame_ramp_hold_id,
+				    false, tf_warning_or_error);
+  finish_expr_stmt (build2_loc (loc, MODIFY_EXPR, TREE_TYPE (actor_hold),
+				actor_hold, frame_hold));
 
   /* Re-write local vars, similarly.  */
   local_vars_transform xform_vars_data
@@ -2805,21 +2896,12 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
   tree r = build_stmt (loc, LABEL_EXPR, del_promise_label);
   add_stmt (r);
 
-  /* We are done with the frame, but if the ramp still has a hold on it
-     we should not cleanup.  So decrement the refcount and then return to
-     the ramp if it is > 0.  */
-  tree coro_frame_refcount
-    = coro_build_frame_access_expr (actor_frame, coro_frame_refcount_id,
-				    false, tf_warning_or_error);
-  tree released = build2_loc (loc, MINUS_EXPR, short_unsigned_type_node,
-			      coro_frame_refcount,
-			      build_int_cst (short_unsigned_type_node, 1));
-  r = cp_build_modify_expr (loc, coro_frame_refcount, NOP_EXPR, released,
-				 tf_warning_or_error);
-  finish_expr_stmt (r);
-  tree cond = build2_loc (loc, NE_EXPR, short_unsigned_type_node,
-			  coro_frame_refcount,
-			  build_int_cst (short_unsigned_type_node, 0));
+  /* We are done with the frame, but if the ramp is still responsible for it
+     (because the coroutine has not suspended), we should not cleanup; the
+     ramp will do that once it has finished with the promise.  Return to the
+     ramp in that case.  */
+  tree cond = build2_loc (loc, NE_EXPR, boolean_type_node, frame_hold,
+			  build_int_cst (TREE_TYPE (frame_hold), 0));
   tree ramp_cu_if = begin_if_stmt ();
   finish_if_stmt_cond (cond, ramp_cu_if);
   finish_return_stmt (NULL_TREE);
@@ -2905,7 +2987,7 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
   coro_aw_data data = {actor, actor_fp, resume_idx_var, i_a_r_c,
 		       del_promise_label, ret_label,
 		       continue_label, restart_dispatch_label, continuation,
-		       handle_type, hfa_m, 2};
+		       handle_type, hfa_m, 2, actor_hold, frame_hold};
   cp_walk_tree (&actor_body, await_statement_expander, &data, NULL);
 
   BIND_EXPR_BODY (actor_bind) = pop_stmt_list (actor_body);
@@ -6036,13 +6118,21 @@ cp_coroutine_transform::wrap_original_function_body ()
   var_list = resume_idx_var;
   add_decl_expr (resume_idx_var);
 
-  tree coro_frame_refcount
-    = coro_build_artificial_var (loc, coro_frame_refcount_id,
-				 short_unsigned_type_node, orig_fn_decl,
-				 NULL_TREE);
-  DECL_CHAIN (coro_frame_refcount) = var_list;
-  var_list = coro_frame_refcount;
-  add_decl_expr (coro_frame_refcount);
+  /* While the ramp is responsible for the coroutine state, this points to
+     a flag in the ramp; see coro_build_ramp_hold_transfer.  */
+  tree ramp_hold_type = build_pointer_type (boolean_type_node);
+  tree frame_ramp_hold
+    = coro_build_artificial_var (loc, coro_frame_ramp_hold_id,
+				 ramp_hold_type, orig_fn_decl, NULL_TREE);
+  DECL_CHAIN (frame_ramp_hold) = var_list;
+  var_list = frame_ramp_hold;
+  add_decl_expr (frame_ramp_hold);
+
+  /* The actor's copy of that; this is a local variable of the actor, not
+     part of the frame, see coro_build_ramp_hold_transfer.  */
+  actor_ramp_hold
+    = coro_build_artificial_var (loc, coro_actor_ramp_hold_id,
+				 ramp_hold_type, resumer, NULL_TREE);
 
   /* If the coroutine has a frame that needs to be freed, this will be set by
      the ramp.  */
@@ -6052,15 +6142,6 @@ cp_coroutine_transform::wrap_original_function_body ()
   var_list = var;
   add_decl_expr (var);
 
-  /* We consider that the body has a use of the frame once we start to process
-     the initial suspend expression. (the use might be relinquished if we
-     encounter an exception before the body is finished).  */
-  tree body_use
-    = build2_loc (loc, PLUS_EXPR, short_unsigned_type_node, coro_frame_refcount,
-		  build_int_cst (short_unsigned_type_node, 1));
-  body_use = cp_build_modify_expr (loc, coro_frame_refcount, NOP_EXPR, body_use,
-				   tf_warning_or_error);
-  finish_expr_stmt (body_use);
   if (flag_exceptions)
     {
       /* Build promise.unhandled_exception();  */
@@ -6081,24 +6162,8 @@ cp_coroutine_transform::wrap_original_function_body ()
       tree tcb = build_stmt (loc, TRY_BLOCK, NULL_TREE, NULL_TREE);
       add_stmt (tcb);
       TRY_STMTS (tcb) = push_stmt_list ();
-      /* We need a new scope to handle the cleanup for the ramp use that is
-	 needed for exceptions.  */
-      tree except_scope = begin_compound_stmt (0);
-      current_binding_level->artificial = 1;
-      tree release
-	= build2_loc (loc, MINUS_EXPR, short_unsigned_type_node,
-		      coro_frame_refcount, build_int_cst (short_unsigned_type_node, 1));
-       release = cp_build_modify_expr (loc, coro_frame_refcount, NOP_EXPR,
-				       release, tf_warning_or_error);
-      /* Once we pass the initial await resume, the cleanup rules on exception
-	 change so that the responsibility lies with the caller.  */
-      release = build3 (COND_EXPR, void_type_node, i_a_r_c,
-			build_empty_stmt (loc), release);
-      push_cleanup (NULL_TREE, release, /*ehonly*/true);
       /* Add the initial await to the start of the user-authored function.  */
       finish_expr_stmt (initial_await);
-      /* End the scope that handles the remove of frame-use on exception.  */
-      finish_compound_stmt (except_scope);
 
       /* Append the original function body.  */
       add_stmt (coroutine_body);
@@ -6134,7 +6199,19 @@ cp_coroutine_transform::wrap_original_function_body ()
       r = build2 (MODIFY_EXPR, short_unsigned_type_node, resume_idx_var,
 		  short_zero);
       finish_expr_stmt (r);
+      /* If the unhandled exception method exits via an exception, the
+	 coroutine is considered suspended at the final suspend point, and
+	 the responsibility for the coroutine state lies with the holder of
+	 the handle (who must destroy it); so hand that over to the body
+	 if the ramp is still responsible for it.  */
+      tree ueh_scope = begin_compound_stmt (0);
+      current_binding_level->artificial = 1;
+      tree handoff
+	= coro_build_ramp_hold_transfer (loc, actor_ramp_hold, frame_ramp_hold,
+					 /*reclaim=*/false);
+      push_cleanup (NULL_TREE, handoff, /*eh_only*/true);
       finish_expr_stmt (ueh);
+      finish_compound_stmt (ueh_scope);
       finish_handler (handler);
       TRY_HANDLERS (tcb) = pop_stmt_list (TRY_HANDLERS (tcb));
     }
@@ -6541,18 +6618,24 @@ cp_coroutine_transform::build_ramp_function ()
      just set it true.  */
   TREE_USED (frame_needs_free) = true;
 
-  tree coro_frame_refcount
-    = coro_build_and_push_artificial_var_with_dve (loc, coro_frame_refcount_id,
-						   short_unsigned_type_node,
-						   orig_fn_decl,
-						   build_int_cst
-						   (short_unsigned_type_node, 0),
-						   deref_fp);
-  /* Cleanup if both the ramp and the body have finished.  */
-  tree cond
-    = build2_loc (loc, EQ_EXPR, short_unsigned_type_node, coro_frame_refcount,
-		  build_int_cst (short_unsigned_type_node, 0));
-  r = build3 (COND_EXPR, void_type_node, cond, delete_frame_call,
+  /* The ramp is responsible for the coroutine state (and so destroys it in
+     the cleanups below) as long as this flag is true; that is, until the
+     coroutine suspends for the first time.  The flag is cleared by the actor
+     when it hands that responsibility over to the coroutine body, see
+     coro_build_ramp_hold_transfer.  After that, the coroutine might be
+     resumed or destroyed by another thread, so we must not access the frame
+     any more (in particular, not to decide whether to destroy it).  */
+  tree ramp_holds
+    = coro_build_and_push_artificial_var (loc, "_Coro_ramp_holds_frame",
+					  boolean_type_node, orig_fn_decl,
+					  boolean_true_node);
+  coro_build_and_push_artificial_var_with_dve (loc, coro_frame_ramp_hold_id,
+					       build_pointer_type
+						 (boolean_type_node),
+					       orig_fn_decl,
+					       build_address (ramp_holds),
+					       deref_fp);
+  r = build3 (COND_EXPR, void_type_node, ramp_holds, delete_frame_call,
 	      build_empty_stmt (loc));
   push_cleanup (coro_fp, r, /*eh_only*/false);
 
@@ -6636,11 +6719,7 @@ cp_coroutine_transform::build_ramp_function ()
 	      if (parm.fr_copy_dtor && parm.fr_copy_dtor != error_mark_node)
 		{
 		  param_dtor_list.safe_push (parm.field_id);
-		  cond
-		    = build2_loc (loc, EQ_EXPR, short_unsigned_type_node,
-				  coro_frame_refcount,
-				  build_int_cst (short_unsigned_type_node, 0));
-		  r = build3_loc (loc, COND_EXPR, void_type_node, cond,
+		  r = build3_loc (loc, COND_EXPR, void_type_node, ramp_holds,
 				  parm.fr_copy_dtor, build_empty_stmt (loc));
 		  push_cleanup (fld_idx, r, /*eh_only*/false);
 		}
@@ -6691,30 +6770,17 @@ cp_coroutine_transform::build_ramp_function ()
   /* If the promise is live, then run its dtor if that's available.  */
   if (promise_dtor && promise_dtor != error_mark_node)
     {
-      cond = build2_loc (loc, EQ_EXPR, short_unsigned_type_node,
-			 coro_frame_refcount,
-			 build_int_cst (short_unsigned_type_node, 0));
-      r = build3 (COND_EXPR, void_type_node, cond, promise_dtor,
+      r = build3 (COND_EXPR, void_type_node, ramp_holds, promise_dtor,
 		  build_empty_stmt (loc));
       push_cleanup (p, r, /*eh_only*/false);
     }
 
-  /* Now that we've constructed everything in the frame, consider it
-     used...  */
-  r = cp_build_modify_expr (loc, coro_frame_refcount, NOP_EXPR,
-			    build_int_cst (short_unsigned_type_node, 1),
-			    tf_warning_or_error);
-  finish_expr_stmt (r);
-  /* ... but when we finish we want to release that, and we want to do that
-     before the frame cleanups run.  But after the gro cleanup, in case it
-     calls destroy (PR121961).  */
-  tree released
-    = build2_loc (loc, MINUS_EXPR, short_unsigned_type_node,
-		  coro_frame_refcount,
-		  build_int_cst (short_unsigned_type_node, 1));
-  released = cp_build_modify_expr (loc, coro_frame_refcount, NOP_EXPR, released,
-				 tf_warning_or_error);
-  push_cleanup (NULL_TREE, released, /*eh_only*/false);
+  /* If the coroutine completes without suspending, the body returns to us
+     without destroying the state, so that the promise is still live while
+     the return object is initialized and the g_r_o is destroyed; then the
+     cleanups above destroy the state.  Otherwise, the body is responsible for
+     the state (and the g_r_o destructor may destroy the coroutine,
+     PR121961).  */
 
   tree get_ro
     = coro_build_promise_expression (orig_fn_decl, p,
@@ -6975,7 +7041,7 @@ cp_coroutine_transform::finish_transforms ()
   current_function_decl = resumer;
   build_actor_fn (fn_start, frame_type, resumer, coroutine_body, orig_fn_decl,
 		  &local_var_uses, &suspend_points, &param_dtor_list,
-		  resume_idx_var, await_count, frame_size);
+		  resume_idx_var, actor_ramp_hold, await_count, frame_size);
 
   current_function_decl = destroyer;
   build_destroy_fn (fn_start, frame_type, destroyer, resumer);
