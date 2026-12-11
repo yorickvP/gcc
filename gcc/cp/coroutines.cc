@@ -1617,6 +1617,9 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
 
   bool ok = false;
   tree susp_return_type = coro_call_return_type (awsp_call, awsp_func);
+  /* A prvalue of non-class type has no cv-qualifiers.  */
+  if (!CLASS_TYPE_P (susp_return_type))
+    susp_return_type = cv_unqualified (susp_return_type);
   if (same_type_p (susp_return_type, void_type_node))
     ok = true;
   else if (same_type_p (susp_return_type, boolean_type_node))
