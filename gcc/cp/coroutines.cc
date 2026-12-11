@@ -6491,6 +6491,19 @@ coro_build_actor_or_destroy_function (tree orig, tree fn_type,
   DECL_USER_ALIGN (fn) = DECL_USER_ALIGN (orig);
   /* Apply attributes from the original fn.  */
   DECL_ATTRIBUTES (fn) = copy_list (DECL_ATTRIBUTES (orig));
+  /* The actor contains the user's code, which was parsed with the options
+     for the original function, and should be compiled with them (as
+     should the destroyer, which can inline the actor).  This also keeps
+     the function body consistent with its options, for instance -g with
+     optimize (1) gives statement frontier debug markers (c++/115859).  */
+  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn)
+    = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (orig);
+  DECL_FUNCTION_SPECIFIC_TARGET (fn) = DECL_FUNCTION_SPECIFIC_TARGET (orig);
+  /* Likewise for flags set by attributes that affect the code generated
+     for the body; most others are looked up in DECL_ATTRIBUTES.  */
+  DECL_NO_INSTRUMENT_FUNCTION_ENTRY_EXIT (fn)
+    = DECL_NO_INSTRUMENT_FUNCTION_ENTRY_EXIT (orig);
+  DECL_NO_LIMIT_STACK (fn) = DECL_NO_LIMIT_STACK (orig);
 
   /* A void return.  */
   tree resdecl = build_decl (loc, RESULT_DECL, 0, void_type_node);
