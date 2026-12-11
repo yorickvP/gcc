@@ -410,7 +410,8 @@ gimple_build_call_from_tree (tree t, tree fnptrtype)
   gimple_call_set_chain (call, CALL_EXPR_STATIC_CHAIN (t));
   gimple_call_set_tail (call, CALL_EXPR_TAILCALL (t));
   gimple_call_set_must_tail (call, CALL_EXPR_MUST_TAIL_CALL (t));
-  gimple_call_set_must_tail_nodiag (call, CALL_EXPR_MUST_TAIL_NODIAG (t));
+  if (CALL_EXPR_MUST_TAIL_NODIAG (t))
+    gimple_call_set_must_tail_nodiag (call);
   gimple_call_set_return_slot_opt (call, CALL_EXPR_RETURN_SLOT_OPT (t));
   if (fndecl
       && fndecl_built_in_p (fndecl, BUILT_IN_NORMAL)

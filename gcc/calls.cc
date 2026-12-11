@@ -1269,8 +1269,8 @@ store_unaligned_arguments_into_pseudos (struct arg_data *args, int num_actuals)
 }
 
 /* Issue an error if CALL_EXPR was flagged as requiring
-   tall-call optimization, unless CALL_EXPR_MUST_TAIL_NODIAG says
-   that a normal call should silently be emitted instead.  */
+   tall-call optimization.  For CALL_EXPR_MUST_TAIL_NODIAG, just
+   silently clear the flag so that a normal call is emitted.  */
 
 void
 maybe_complain_about_tail_call (tree call_expr, const char *reason)
@@ -1286,11 +1286,10 @@ maybe_complain_about_tail_call (tree call_expr, const char *reason)
     }
   if (CALL_EXPR_MUST_TAIL_CALL (call_expr))
     {
-      if (!CALL_EXPR_MUST_TAIL_NODIAG (call_expr))
-	error_at (EXPR_LOCATION (call_expr), "cannot tail-call: %s", reason);
+      error_at (EXPR_LOCATION (call_expr), "cannot tail-call: %s", reason);
       CALL_EXPR_MUST_TAIL_CALL (call_expr) = 0;
-      CALL_EXPR_MUST_TAIL_NODIAG (call_expr) = 0;
     }
+  CALL_EXPR_MUST_TAIL_NODIAG (call_expr) = 0;
 }
 
 /* Fill in ARGS_SIZE and ARGS array based on the parameters found in
@@ -2599,14 +2598,14 @@ can_implement_as_sibling_call_p (tree exp,
       maybe_complain_about_tail_call (exp, _("callee returns twice"));
       return false;
     }
-  if ((flags & ECF_NORETURN) && !CALL_EXPR_MUST_TAIL_CALL (exp))
+  if ((flags & ECF_NORETURN) && !CALL_EXPR_MUST_TAIL_ANY (exp))
     {
       maybe_complain_about_tail_call (exp, _("callee does not return"));
       return false;
     }
 
   if (TYPE_VOLATILE (TREE_TYPE (TREE_TYPE (addr)))
-      && !CALL_EXPR_MUST_TAIL_CALL (exp))
+      && !CALL_EXPR_MUST_TAIL_ANY (exp))
     {
       maybe_complain_about_tail_call (exp, _("volatile function type"));
       return false;
@@ -3094,7 +3093,7 @@ expand_call (tree exp, rtx target, int ignore)
     }
   if (!flag_optimize_sibling_calls
 	&& !CALL_FROM_THUNK_P (exp)
-	&& !CALL_EXPR_MUST_TAIL_CALL (exp))
+	&& !CALL_EXPR_MUST_TAIL_ANY (exp))
     try_tail_call = 0;
   if (args_size.var)
     {
@@ -3131,7 +3130,7 @@ expand_call (tree exp, rtx target, int ignore)
 
   /* If the user has marked the function as requiring tail-call
      optimization, attempt it.  */
-  if (CALL_EXPR_MUST_TAIL_CALL (exp))
+  if (CALL_EXPR_MUST_TAIL_ANY (exp))
     try_tail_call = 1;
 
   /*  Rest of purposes for tail call optimizations to fail.  */

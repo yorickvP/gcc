@@ -1395,6 +1395,29 @@ fn_in_pragma_suppress_coverage_p (function *fn)
   return false;
 }
 
+/* Return true if edge E, which leaves a basic block ending in a must tail
+   call that silently falls back to a normal call when the tail call cannot
+   be made, should be ignored for profiling.  When the tail call is made,
+   control leaves the function from the call, as along the fake edge to the
+   exit block that the call has, never along the other edges.  Ignore those,
+   so that no counter is placed after the call and the tail call remains
+   possible, but keep the fake edge, so that the counts remain consistent.
+   (If the call falls back to a normal call, the blocks after it run more
+   often than recorded.)  */
+
+static bool
+ignore_edge_after_nodiag_musttail_p (edge e)
+{
+  if (e->flags & EDGE_FAKE)
+    return false;
+  edge f;
+  edge_iterator ei;
+  FOR_EACH_EDGE (f, ei, e->src->succs)
+    if ((f->flags & EDGE_FAKE) && f->dest == EXIT_BLOCK_PTR_FOR_FN (cfun))
+      return true;
+  return false;
+}
+
 /* Instrument and/or analyze program behavior based on program the CFG.
 
    This function creates a representation of the control flow graph (of
@@ -1587,7 +1610,9 @@ branch_prob (bool thunk)
 	  gimple *stmt = gsi_stmt (gsi);
 	  if (stmt
 	      && is_gimple_call (stmt)
-	      && gimple_call_must_tail_p (as_a <const gcall *> (stmt)))
+	      && gimple_call_must_tail_p (as_a <const gcall *> (stmt))
+	      && (!gimple_call_must_tail_nodiag_p (as_a <const gcall *> (stmt))
+		  || ignore_edge_after_nodiag_musttail_p (e)))
 	    {
 	      EDGE_INFO (e)->ignore = 1;
 	      ignored_edges++;
@@ -1950,6 +1975,28 @@ union_groups (basic_block bb1, basic_block bb2)
   bb1g->aux = bb2g;
 }
 
+/* Return true if basic block BB contains nothing that would prevent a tail
+   call in a predecessor block from being made, i.e. if it contains only
+   statements that tree-tailcall ignores, possibly ending with a return.  */
+
+static bool
+only_return_after_tail_call_p (basic_block bb)
+{
+  for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
+       gsi_next (&gsi))
+    {
+      gimple *stmt = gsi_stmt (gsi);
+      if (gimple_code (stmt) != GIMPLE_LABEL
+	  && gimple_code (stmt) != GIMPLE_RETURN
+	  && gimple_code (stmt) != GIMPLE_NOP
+	  && gimple_code (stmt) != GIMPLE_PREDICT
+	  && !gimple_clobber_p (stmt)
+	  && !is_gimple_debug (stmt))
+	return false;
+    }
+  return true;
+}
+
 /* This function searches all of the edges in the program flow graph, and puts
    as many bad edges as possible onto the spanning tree.  Bad edges include
    abnormals edges, which can't be instrumented at the moment.  Since it is
@@ -1970,6 +2017,44 @@ find_spanning_tree (struct edge_list *el)
 
   /* Add fake edge exit to entry we can't instrument.  */
   union_groups (EXIT_BLOCK_PTR_FOR_FN (cfun), ENTRY_BLOCK_PTR_FOR_FN (cfun));
+
+  /* Profiling code on the path from a must tail call to the return would
+     prevent the tail call.  For must tail calls that silently fall back to
+     normal calls, nothing prevents that path from being instrumented, so
+     put it on the tree first.  The edge out of the call block itself is
+     ignored, see ignore_edge_after_nodiag_musttail_p.  */
+  if (cfun->has_musttail)
+    FOR_EACH_BB_FN (bb, cfun)
+      {
+	gcall *call = safe_dyn_cast <gcall *> (*gsi_last_nondebug_bb (bb));
+	if (!call || !gimple_call_must_tail_nodiag_p (call))
+	  continue;
+	edge e;
+	edge_iterator ei;
+	FOR_EACH_EDGE (e, ei, bb->succs)
+	  if (EDGE_INFO (e)->ignore
+	      && !(e->flags & (EDGE_FAKE | EDGE_EH | EDGE_ABNORMAL)))
+	    break;
+	if (!e)
+	  continue;
+	for (basic_block b = e->dest;
+	     b != EXIT_BLOCK_PTR_FOR_FN (cfun)
+	     && single_succ_p (b)
+	     && only_return_after_tail_call_p (b);
+	     b = single_succ (b))
+	  {
+	    edge s = single_succ_edge (b);
+	    if (!EDGE_INFO (s)->ignore
+		&& find_group (s->src) != find_group (s->dest))
+	      {
+		if (dump_file)
+		  fprintf (dump_file, "Edge %d to %d after must tail call put "
+			   "to tree\n", s->src->index, s->dest->index);
+		EDGE_INFO (s)->on_tree = 1;
+		union_groups (s->src, s->dest);
+	      }
+	  }
+      }
 
   /* First add all abnormal edges to the tree unless they form a cycle. Also
      add all edges to the exit block to avoid inserting profiling code behind

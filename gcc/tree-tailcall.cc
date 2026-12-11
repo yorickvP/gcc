@@ -535,7 +535,6 @@ maybe_error_musttail (gcall *call, const char *err, bool diag_musttail)
 	 whack-a-mole for the user. But currently there is too much
 	 redundancy in the reporting, so keep it simple.  */
       gimple_call_set_must_tail (call, false); /* Avoid another error.  */
-      gimple_call_set_must_tail_nodiag (call, false);
       gimple_call_set_tail (call, false);
     }
   if (dump_file && (dump_flags & TDF_DETAILS))
@@ -1215,7 +1214,12 @@ find_tail_calls (basic_block bb, edge esucc, struct tailcall **ret,
 	  && retry_tsan_func_exit == 1
 	  && gimple_call_builtin_p (stmt, BUILT_IN_TSAN_FUNC_EXIT)
 	  && !has_tsan_func_exit
-	  && gimple_call_must_tail_p (call))
+	  && gimple_call_must_tail_p (call)
+	  /* Moving __tsan_func_exit before the call is only correct if
+	     the call is then certainly emitted as a tail call, which is
+	     not the case for must tail calls that silently fall back to
+	     normal calls.  */
+	  && !gimple_call_must_tail_nodiag_p (call))
 	{
 	  has_tsan_func_exit = true;
 	  continue;

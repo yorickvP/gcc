@@ -3474,41 +3474,43 @@ gimple_call_tail_p (const gcall *s)
   return (s->subcode & GF_CALL_TAILCALL) != 0;
 }
 
-/* Mark (or clear) call statement S as requiring tail call optimization.  */
+/* Mark call statement S as requiring tail call optimization, diagnosing
+   failure to do it, or clear any tail call requirement (including one set
+   by gimple_call_set_must_tail_nodiag).  */
 
 inline void
 gimple_call_set_must_tail (gcall *s, bool must_tail_p)
 {
   if (must_tail_p)
-    s->subcode |= GF_CALL_MUST_TAIL_CALL;
+    s->subcode = ((s->subcode & ~GF_CALL_MUST_TAIL_NODIAG)
+		  | GF_CALL_MUST_TAIL_CALL);
   else
-    s->subcode &= ~GF_CALL_MUST_TAIL_CALL;
+    s->subcode &= ~(GF_CALL_MUST_TAIL_CALL | GF_CALL_MUST_TAIL_NODIAG);
+}
+
+/* Mark call statement S as requiring tail call optimization because the
+   compiler rather than the user asked for it: if the tail call cannot be
+   done, a normal call is emitted without diagnosing it.  */
+
+inline void
+gimple_call_set_must_tail_nodiag (gcall *s)
+{
+  s->subcode = ((s->subcode & ~GF_CALL_MUST_TAIL_CALL)
+		| GF_CALL_MUST_TAIL_NODIAG);
 }
 
 /* Return true if call statement has been marked as requiring
-   tail call optimization.  */
+   tail call optimization, by either of the functions above.  */
 
 inline bool
 gimple_call_must_tail_p (const gcall *s)
 {
-  return (s->subcode & GF_CALL_MUST_TAIL_CALL) != 0;
-}
-
-/* Mark (or clear) call statement S, which requires tail call optimization,
-   as one for which the compiler rather than the user requested it: if the
-   tail call cannot be done, emit a normal call without diagnosing it.  */
-
-inline void
-gimple_call_set_must_tail_nodiag (gcall *s, bool nodiag_p)
-{
-  if (nodiag_p)
-    s->subcode |= GF_CALL_MUST_TAIL_NODIAG;
-  else
-    s->subcode &= ~GF_CALL_MUST_TAIL_NODIAG;
+  return (s->subcode & (GF_CALL_MUST_TAIL_CALL | GF_CALL_MUST_TAIL_NODIAG)) != 0;
 }
 
 /* Return true if call statement S requires tail call optimization, but
-   failure to do it must not be diagnosed.  */
+   failure to do it must not be diagnosed and a normal call is to be
+   emitted instead.  */
 
 inline bool
 gimple_call_must_tail_nodiag_p (const gcall *s)

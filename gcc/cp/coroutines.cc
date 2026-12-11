@@ -3109,7 +3109,6 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
      call to setjmp in the coroutine body) prevent the tail call.  So ask
      for a tail call that is made whenever possible, but that silently
      falls back to a normal call rather than causing an error.  */
-  CALL_EXPR_MUST_TAIL_CALL (resume) = true;
   CALL_EXPR_MUST_TAIL_NODIAG (resume) = true;
   finish_expr_stmt (resume);
 

@@ -4,7 +4,8 @@
 // the handle of another coroutine and a final awaiter that returns the
 // continuation, many times over.  If the actor does not tail call the
 // returned handle, every transfer leaves a frame behind; detect that from
-// the stack address directly rather than waiting for the stack to overflow.
+// the stack address directly rather than waiting for the stack to overflow,
+// so that a modest number of transfers is enough.
 
 #include <coroutine>
 #include <cstdlib>
@@ -117,7 +118,7 @@ outer (long n)
 int
 main ()
 {
-  const long N = 5000000;
+  const long N = 20000;
   {
     task a = ping (0, N);
     task b = ping (1, N + 1);

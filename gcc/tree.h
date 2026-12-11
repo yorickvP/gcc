@@ -777,13 +777,19 @@ extern void omp_clause_range_check_failed (const_tree, const char *, int,
 #define CALL_EXPR_MUST_TAIL_CALL(NODE) \
   (CALL_EXPR_CHECK (NODE)->base.static_flag)
 
-/* Set on a CALL_EXPR that also has CALL_EXPR_MUST_TAIL_CALL set if the
-   tail call was requested by the compiler rather than by the user.  Such a
-   call is turned into a tail call at all optimization levels when possible,
-   but if that cannot be done, it is silently emitted as a normal call
-   instead of diagnosing an error.  */
+/* Set on a CALL_EXPR, instead of CALL_EXPR_MUST_TAIL_CALL, if the
+   compiler rather than the user wants the call to be a tail call for
+   correctness.  Like a CALL_EXPR_MUST_TAIL_CALL call, it is turned into a
+   tail call at all optimization levels whenever possible, but if that
+   cannot be done, it is silently emitted as a normal call instead of
+   diagnosing an error.  Losing this flag only loses the tail call.  */
 #define CALL_EXPR_MUST_TAIL_NODIAG(NODE) \
-  (CALL_EXPR_CHECK (NODE)->base.asm_written_flag)
+  (CALL_EXPR_CHECK (NODE)->base.deprecated_flag)
+
+/* True if CALL_EXPR NODE is required to be a tail call, with or without
+   diagnosing failure to make it one.  */
+#define CALL_EXPR_MUST_TAIL_ANY(NODE) \
+  (CALL_EXPR_MUST_TAIL_CALL (NODE) || CALL_EXPR_MUST_TAIL_NODIAG (NODE))
 
 /* Used as a temporary field on a CASE_LABEL_EXPR to indicate that the
    CASE_LOW operand has been processed.  */

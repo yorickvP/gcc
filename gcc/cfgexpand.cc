@@ -3191,8 +3191,9 @@ expand_call_stmt (gcall *stmt)
     TREE_NOTHROW (exp) = 1;
 
   CALL_EXPR_TAILCALL (exp) = gimple_call_tail_p (stmt);
-  CALL_EXPR_MUST_TAIL_CALL (exp) = gimple_call_must_tail_p (stmt);
   CALL_EXPR_MUST_TAIL_NODIAG (exp) = gimple_call_must_tail_nodiag_p (stmt);
+  CALL_EXPR_MUST_TAIL_CALL (exp) = (gimple_call_must_tail_p (stmt)
+				    && !CALL_EXPR_MUST_TAIL_NODIAG (exp));
   CALL_EXPR_RETURN_SLOT_OPT (exp) = gimple_call_return_slot_opt_p (stmt);
   if (decl
       && fndecl_built_in_p (decl, BUILT_IN_NORMAL)

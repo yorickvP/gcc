@@ -1540,9 +1540,6 @@ struct GTY(()) tree_base {
            RECORD_TYPE, UNION_TYPE, QUAL_UNION_TYPE
            BLOCK, STRING_CST
 
-       CALL_EXPR_MUST_TAIL_NODIAG in
-           CALL_EXPR
-
        SSA_NAME_OCCURS_IN_ABNORMAL_PHI in
            SSA_NAME
 
@@ -1576,6 +1573,9 @@ struct GTY(()) tree_base {
        TREE_DEPRECATED in
            all decls
 	   all types
+
+       CALL_EXPR_MUST_TAIL_NODIAG in
+	   CALL_EXPR
 
        IDENTIFIER_TRANSPARENT_ALIAS in
            IDENTIFIER_NODE

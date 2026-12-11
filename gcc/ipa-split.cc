@@ -1528,13 +1528,14 @@ split_function (basic_block return_bb, class split_point *split_point,
   call = gimple_build_call_vec (node->decl, args_to_pass);
   if (cur_node->get_fun ()->has_musttail && !add_tsan_func_exit)
     {
-      gimple_call_set_must_tail (call, true);
       /* If none of the must tail calls asks for failure to be diagnosed
 	 (e.g. because they were all requested by the compiler), do not
 	 diagnose failure to tail call the split part either.  */
-      if (!has_diag_musttail_call_p (cur_node->get_fun ())
-	  && !has_diag_musttail_call_p (DECL_STRUCT_FUNCTION (node->decl)))
-	gimple_call_set_must_tail_nodiag (call, true);
+      if (has_diag_musttail_call_p (cur_node->get_fun ())
+	  || has_diag_musttail_call_p (DECL_STRUCT_FUNCTION (node->decl)))
+	gimple_call_set_must_tail (call, true);
+      else
+	gimple_call_set_must_tail_nodiag (call);
     }
   gimple_set_block (call, DECL_INITIAL (current_function_decl));
   args_to_pass.release ();
