@@ -824,6 +824,18 @@ coro_promise_type_found_p (tree fndecl, location_t loc)
 	  return false;
 	}
 
+      /* The promise type must be a class type, since we need to look up
+	 members in it.  */
+      if (!CLASS_TYPE_P (coro_info->promise_type))
+	{
+	  if (!coro_info->coro_promise_error_emitted)
+	    error_at (loc, "the promise type %qT for this coroutine is not"
+		      " a class type", coro_info->promise_type);
+	  coro_info->coro_promise_error_emitted = true;
+	  coro_info->promise_type = NULL_TREE;
+	  return false;
+	}
+
       /* Try to find the handle type for the promise.  */
       tree handle_type
 	= instantiate_coro_handle_for_promise_type (loc, coro_info->promise_type);
