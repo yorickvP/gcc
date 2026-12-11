@@ -6509,6 +6509,43 @@ loop_cond_prep (tree stmt, vec<tree *> &inner, vec<tree *> &outer)
     }
 }
 
+/* True while we build the initialization of an object whose initializer
+   contains an await expression, with exceptions disabled.  */
+
+bool coro_subobject_cleanups_p;
+
+/* A tree-walk callback that returns an await expression.  */
+
+static tree
+find_await_in_init_r (tree *tp, int *walk_subtrees, void *)
+{
+  if (TREE_CODE (*tp) == CO_AWAIT_EXPR || TREE_CODE (*tp) == CO_YIELD_EXPR)
+    return *tp;
+  if (TYPE_P (*tp))
+    *walk_subtrees = 0;
+  return NULL_TREE;
+}
+
+/* Return true if INIT, the initializer of an aggregate or of an array in
+   the function that we are compiling, contains an await expression.  The
+   coroutine can then be destroyed while it is suspended in the middle of the
+   initialization, and the subobjects that have been initialized by then have
+   to be destroyed, as they are when an exception is thrown.  The coroutine
+   transformation uses the cleanups that we make for exceptions for both
+   (see maybe_promote_temps), so that we need those even if exceptions are
+   disabled.  */
+
+bool
+coro_init_may_suspend_p (tree init)
+{
+  if (!init
+      || !current_function_decl
+      || !DECL_LANG_SPECIFIC (current_function_decl)
+      || !DECL_COROUTINE_P (current_function_decl))
+    return false;
+  return cp_walk_tree_without_duplicates (&init, find_await_in_init_r, NULL);
+}
+
 /* Whether there is a suspension point in a compound statement, for each of
    those that we have looked at.  */
 

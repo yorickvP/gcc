@@ -4638,6 +4638,13 @@ build_vec_init (tree base, tree maxindex, tree init,
   tree obase = base;
   bool xvalue = false;
   bool errors = false;
+  /* If a coroutine can be destroyed while it is suspended in the
+     initializer, we need the cleanup for the elements even with
+     -fno-exceptions.  */
+  auto cc = (make_temp_override
+	     (coro_subobject_cleanups_p,
+	      (coro_subobject_cleanups_p
+	       || (!flag_exceptions && coro_init_may_suspend_p (init)))));
   location_t loc = (init ? cp_expr_loc_or_input_loc (init)
 		    : location_of (base));
 
@@ -4802,7 +4809,7 @@ build_vec_init (tree base, tree maxindex, tree init,
   /* Protect the entire array initialization so that we can destroy
      the partially constructed array if an exception is thrown.
      But don't do this if we're assigning.  */
-  if (flag_exceptions
+  if ((flag_exceptions || coro_subobject_cleanups_p)
       /* And don't clean up from clobbers, the actual initialization will
 	 follow as a separate build_vec_init.  */
       && !(init && TREE_CLOBBER_P (init))

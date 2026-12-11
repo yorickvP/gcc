@@ -635,7 +635,7 @@ cxx_incomplete_type_error (location_t loc, const_tree value, const_tree type)
 static void
 maybe_push_temp_cleanup (tree sub, vec<tree,va_gc> **flags)
 {
-  if (!flag_exceptions)
+  if (!flag_exceptions && !coro_subobject_cleanups_p)
     return;
   if (tree cleanup
       = cxx_maybe_build_cleanup (sub, tf_warning_or_error))
@@ -929,6 +929,14 @@ split_nonconstant_init (tree dest, tree init)
       /* Subobject initializers are not full-expressions.  */
       auto fe = (make_temp_override
 		 (current_stmt_tree ()->stmts_are_full_exprs_p, 0));
+
+      /* If a coroutine can be destroyed while it is suspended in the
+	 initializer, we need the cleanups for the subobjects even with
+	 -fno-exceptions.  */
+      auto cc = (make_temp_override
+		 (coro_subobject_cleanups_p,
+		  (coro_subobject_cleanups_p
+		   || (!flag_exceptions && coro_init_may_suspend_p (init)))));
 
       init = cp_fully_fold_init (init);
       code = push_stmt_list ();

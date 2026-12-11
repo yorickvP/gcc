@@ -9589,6 +9589,8 @@ extern tree coro_get_destroy_function		(tree);
 extern tree coro_get_ramp_function		(tree);
 
 extern tree co_await_get_resume_call		(tree await_expr);
+extern bool coro_subobject_cleanups_p;
+extern bool coro_init_may_suspend_p		(tree);
 
 /* Only for use by modules.  */
 extern void coro_set_transform_functions	(tree, tree, tree);
