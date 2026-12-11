@@ -2685,7 +2685,7 @@ transform_await_expr (tree await_expr, await_xform_data *xform)
   location_t loc = EXPR_LOCATION (await_expr);
   if (!si)
     {
-      error_at (loc, "no suspend point info for %qD", await_expr);
+      error_at (loc, "no suspend point info for %qE", await_expr);
       return error_mark_node;
     }
 
@@ -5546,6 +5546,49 @@ coro_full_expr_stmt_list_p (tree stmt)
   return flatten_stmt_list_p (TREE_OPERAND (stmt, 0), stmts);
 }
 
+static tree await_statement_walker (tree *, int *, void *);
+static tree *loop_cond_prep (tree, vec<tree *> &, vec<tree *> &);
+
+/* STMT is a loop whose condition declares a variable (as in
+   'while (T v = init)' or 'for (; T v = init; incr)'); the declaration has
+   been moved into the loop's COND_PREP (see adjust_loop_decl_cond), which
+   genericize_c_loop will expand on every iteration, with the condition, the
+   body and the increment moved into its scope.  Walk the parts of the loop
+   with await_statement_walker as if they were nested like that.  */
+
+static tree
+await_walk_cond_prep_loop (tree stmt, void *d)
+{
+  susp_frame_data *awpts = (susp_frame_data *) d;
+  auto_vec<tree *, 3> inner, outer;
+  tree *prep = loop_cond_prep (stmt, inner, outer);
+  gcc_checking_assert (prep);
+  tree res;
+  for (tree *t : outer)
+    if ((res = cp_walk_tree (t, await_statement_walker, d, NULL)))
+      return res;
+  if (TREE_CODE (*prep) != BIND_EXPR)
+    {
+      /* Unexpected, but we can still deal with the statements.  */
+      if ((res = cp_walk_tree (prep, await_statement_walker, d, NULL)))
+	return res;
+      for (tree *t : inner)
+	if ((res = cp_walk_tree (t, await_statement_walker, d, NULL)))
+	  return res;
+      return NULL_TREE;
+    }
+  vec_safe_push (awpts->bind_stack, *prep);
+  vec_safe_push (awpts->block_stack, BIND_EXPR_BLOCK (*prep));
+  res = cp_walk_tree (&BIND_EXPR_BODY (*prep), await_statement_walker, d,
+		      NULL);
+  for (tree *t : inner)
+    if (!res)
+      res = cp_walk_tree (t, await_statement_walker, d, NULL);
+  awpts->block_stack->pop ();
+  awpts->bind_stack->pop ();
+  return res;
+}
+
 /* Tree walk callback to analyze, register and pre-process statements that
    contain await expressions.  */
 
@@ -5727,11 +5770,14 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
 
 	    /* So now walk the body statement (list), if there were no await
 	       expressions, then this handles the original body - and either
-	       way we will have finished with this statement.  */
-	    res = cp_walk_tree (&FOR_BODY (for_stmt),
-				await_statement_walker, d, NULL);
+	       way we will have finished with this statement.  When the
+	       condition declares a variable, its initialization (which can
+	       contain await expressions) is in FOR_COND_PREP.  */
 	    *do_subtree = 0; /* Done subtrees.  */
-	    return res;
+	    if (FOR_COND_PREP (for_stmt))
+	      return await_walk_cond_prep_loop (for_stmt, d);
+	    return cp_walk_tree (&FOR_BODY (for_stmt),
+				 await_statement_walker, d, NULL);
 	  }
 	  break;
 	case WHILE_STMT:
@@ -5747,7 +5793,15 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
 	    tree while_stmt = *stmt;
 	    if (!(cp_walk_tree (&WHILE_COND (while_stmt),
 		  find_any_await, &await_ptr, &visited)))
-	      return NULL_TREE; /* Nothing special to do here.  */
+	      {
+		if (!WHILE_COND_PREP (while_stmt))
+		  return NULL_TREE; /* Nothing special to do here.  */
+		/* The condition declares a variable, whose initialization
+		   (which can contain await expressions) is in
+		   WHILE_COND_PREP.  */
+		*do_subtree = 0;
+		return await_walk_cond_prep_loop (while_stmt, d);
+	      }
 
 	    tree insert_list = push_stmt_list ();
 	    coro_build_add_if_not_cond_break (WHILE_COND (while_stmt));
@@ -5757,10 +5811,11 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
 	    WHILE_BODY (while_stmt) = pop_stmt_list (insert_list);
 	    WHILE_COND (while_stmt) = boolean_true_node;
 	    /* So now walk the new statement list.  */
-	    res = cp_walk_tree (&WHILE_BODY (while_stmt),
-				await_statement_walker, d, NULL);
 	    *do_subtree = 0; /* Done subtrees.  */
-	    return res;
+	    if (WHILE_COND_PREP (while_stmt))
+	      return await_walk_cond_prep_loop (while_stmt, d);
+	    return cp_walk_tree (&WHILE_BODY (while_stmt),
+				 await_statement_walker, d, NULL);
 	  }
 	  break;
 	case DO_STMT:
