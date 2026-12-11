@@ -824,6 +824,11 @@ coro_promise_type_found_p (tree fndecl, location_t loc)
   /* Without this, we cannot really proceed.  */
   gcc_checking_assert (coro_info);
 
+  /* If we found the promise type before but could not set up the rest,
+     that has been diagnosed already.  */
+  if (coro_info->promise_type != NULL_TREE && !coro_info->handle_type)
+    return false;
+
   /* If we don't already have a current promise type, try to look it up.  */
   if (coro_info->promise_type == NULL_TREE)
     {
@@ -872,22 +877,22 @@ coro_promise_type_found_p (tree fndecl, location_t loc)
 	  return false;
 	}
 
-      /* Try to find the handle type for the promise.  */
+      /* Try to find the handle type for the promise.  If that fails, we
+	 leave the handle type unset, so that we fail again (without
+	 repeating the diagnostic) the next time we are asked, rather than
+	 go on without the proxies built below.  */
       tree handle_type
 	= instantiate_coro_handle_for_promise_type (loc, coro_info->promise_type);
-      if (handle_type == NULL_TREE)
-	return false;
-      tree from_address = get_handle_type_from_address (loc, handle_type);
-      if (from_address == NULL_TREE)
-	return false;
-
-      /* Complete this, we're going to use it.  */
-      coro_info->handle_type = complete_type_or_else (handle_type, fndecl);
-      coro_info->from_address = from_address;
-
-      /* Diagnostic would be emitted by complete_type_or_else.  */
+      tree from_address = NULL_TREE;
+      if (handle_type)
+	from_address = get_handle_type_from_address (loc, handle_type);
+      if (from_address)
+	/* Complete this, we're going to use it.  Diagnostic would be
+	   emitted by complete_type_or_else.  */
+	coro_info->handle_type = complete_type_or_else (handle_type, fndecl);
       if (!coro_info->handle_type)
 	return false;
+      coro_info->from_address = from_address;
 
       /* Build a proxy for a handle to "self" as the param to
 	 await_suspend() calls.  */
