@@ -8289,7 +8289,14 @@ build_op_delete_call_1 (enum tree_code code, tree addr, tree size,
 	       from further consideration.  */
 	    if (aligned_new_threshold)
 	      {
-		bool want_align = type_has_new_extended_alignment (type);
+		/* A coroutine frame is never allocated by an allocation
+		   function with a parameter of type std::align_val_t
+		   ([dcl.fct.def.coroutine]/9), so it is not deallocated by
+		   such a deallocation function either, even if the type we
+		   look the function up in, the promise type, has
+		   new-extended alignment.  */
+		bool want_align = (!coro_p
+				   && type_has_new_extended_alignment (type));
 		if (di_elt.aligned != di_fn.aligned)
 		  {
 		    if (want_align == di_elt.aligned)
