@@ -1269,7 +1269,8 @@ store_unaligned_arguments_into_pseudos (struct arg_data *args, int num_actuals)
 }
 
 /* Issue an error if CALL_EXPR was flagged as requiring
-   tall-call optimization.  */
+   tall-call optimization, unless CALL_EXPR_MUST_TAIL_NODIAG says
+   that a normal call should silently be emitted instead.  */
 
 void
 maybe_complain_about_tail_call (tree call_expr, const char *reason)
@@ -1285,8 +1286,10 @@ maybe_complain_about_tail_call (tree call_expr, const char *reason)
     }
   if (CALL_EXPR_MUST_TAIL_CALL (call_expr))
     {
-      error_at (EXPR_LOCATION (call_expr), "cannot tail-call: %s", reason);
+      if (!CALL_EXPR_MUST_TAIL_NODIAG (call_expr))
+	error_at (EXPR_LOCATION (call_expr), "cannot tail-call: %s", reason);
       CALL_EXPR_MUST_TAIL_CALL (call_expr) = 0;
+      CALL_EXPR_MUST_TAIL_NODIAG (call_expr) = 0;
     }
 }
 

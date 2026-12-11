@@ -3196,6 +3196,12 @@ Target uses natural alignment (aligned to type size) for types of
 @item tail_call
 Target supports tail-call optimizations.
 
+@item indirect_musttail
+Target can turn a @code{musttail} call through a function pointer into
+a sibling call, even when not optimizing.  The caller and the callee have
+the same type.  C++ coroutine symmetric transfer needs this to run in
+bounded stack space.
+
 @item target_natural_alignment_64
 Target uses natural alignment (aligned to type size) for types of
 64 bits or less.

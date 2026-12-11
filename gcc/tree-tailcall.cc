@@ -210,6 +210,7 @@ suitable_for_tail_call_opt_p (gcall *call, bool diag_musttail)
 
   if (diag_musttail
       && gimple_call_must_tail_p (call)
+      && !gimple_call_must_tail_nodiag_p (call)
       && warn_musttail_local_addr)
     for (unsigned int i = 0; i < gimple_call_num_args (call); i++)
       {
@@ -518,19 +519,23 @@ propagate_through_phis (tree var, edge e)
 
 /* Report an error for failing to tail convert must call CALL
    with error message ERR. Also clear the flag to prevent further
-   errors.  */
+   errors.  If the must tail call is one whose failure should not
+   be diagnosed, just clear the flags so that it is expanded as a
+   normal call.  */
 
 static void
 maybe_error_musttail (gcall *call, const char *err, bool diag_musttail)
 {
   if (gimple_call_must_tail_p (call) && diag_musttail)
     {
-      error_at (gimple_location (call), "cannot tail-call: %s", err);
+      if (!gimple_call_must_tail_nodiag_p (call))
+	error_at (gimple_location (call), "cannot tail-call: %s", err);
       /* Avoid another error. ??? If there are multiple reasons why tail
 	 calls fail it might be useful to report them all to avoid
 	 whack-a-mole for the user. But currently there is too much
 	 redundancy in the reporting, so keep it simple.  */
       gimple_call_set_must_tail (call, false); /* Avoid another error.  */
+      gimple_call_set_must_tail_nodiag (call, false);
       gimple_call_set_tail (call, false);
     }
   if (dump_file && (dump_flags & TDF_DETAILS))
@@ -1095,8 +1100,8 @@ find_tail_calls (basic_block bb, edge esucc, struct tailcall **ret,
 	      if (diag_musttail && gimple_call_must_tail_p (call))
 		{
 		  auto opt = OPT_Wmaybe_musttail_local_addr;
-		  if (!warning_suppressed_p (call,
-					     opt))
+		  if (!gimple_call_must_tail_nodiag_p (call)
+		      && !warning_suppressed_p (call, opt))
 		    {
 		      warning_at (gimple_location (call), opt,
 				  "address of local variable can escape to "
@@ -1119,7 +1124,8 @@ find_tail_calls (basic_block bb, edge esucc, struct tailcall **ret,
 		  if (diag_musttail && gimple_call_must_tail_p (call))
 		    {
 		      auto opt = OPT_Wmaybe_musttail_local_addr;
-		      if (!warning_suppressed_p (call, opt))
+		      if (!gimple_call_must_tail_nodiag_p (call)
+			  && !warning_suppressed_p (call, opt))
 			{
 			  if (!DECL_ARTIFICIAL (var) && DECL_NAME (var))
 			    warning_at (gimple_location (call), opt,
@@ -1144,6 +1150,7 @@ find_tail_calls (basic_block bb, edge esucc, struct tailcall **ret,
     }
   if (diag_musttail
       && gimple_call_must_tail_p (call)
+      && !gimple_call_must_tail_nodiag_p (call)
       && !warning_suppressed_p (call, OPT_Wmaybe_musttail_local_addr))
     for (tree param = DECL_ARGUMENTS (current_function_decl);
 	 param; param = DECL_CHAIN (param))

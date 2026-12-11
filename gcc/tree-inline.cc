@@ -1899,7 +1899,10 @@ remap_gimple_stmt (gimple *stmt, copy_body_data *id)
 	  if (gimple_call_must_tail_p (call_stmt)
 	      && id->call_stmt
 	      && !gimple_call_must_tail_p (id->call_stmt))
-	    gimple_call_set_must_tail (call_stmt, false);
+	    {
+	      gimple_call_set_must_tail (call_stmt, false);
+	      gimple_call_set_must_tail_nodiag (call_stmt, false);
+	    }
 	  if (gimple_call_internal_p (call_stmt))
 	    switch (gimple_call_internal_fn (call_stmt))
 	      {

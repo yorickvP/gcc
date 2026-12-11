@@ -14496,6 +14496,18 @@ proc check_effective_target_musttail { } {
     } {-fdump-rtl-expand-all}] ;# The "SIBCALL" note requires a detailed dump.
 }
 
+# Return 1 if the target can perform musttail optimizations of an
+# indirect call to a function of the same type as the caller, even at
+# -O0.  This is what C++ coroutine symmetric transfer relies on.
+proc check_effective_target_indirect_musttail { } {
+    return [check_no_messages_and_pattern indirect_musttail ",SIBCALL" rtl-expand {
+	__attribute__((__noipa__)) void bar (void **p)
+	{
+	  [[gnu::musttail]] return ((void (*) (void **)) *p) (p);
+	}
+    } {-fdump-rtl-expand-all}] ;# The "SIBCALL" note requires a detailed dump.
+}
+
 # Return 1 if the target can perform musttail for externals
 proc check_effective_target_external_musttail { } {
     return [check_no_messages_and_pattern external_musttail ",SIBCALL" rtl-expand {

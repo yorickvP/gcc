@@ -1201,6 +1201,23 @@ find_split_points (basic_block return_bb, sreal overall_time, int overall_size)
   BITMAP_FREE (current.ssa_names_to_pass);
 }
 
+/* Return true if function FN contains a must tail call whose failure
+   should be diagnosed.  */
+
+static bool
+has_diag_musttail_call_p (function *fn)
+{
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, fn)
+    for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
+	 gsi_next (&gsi))
+      if (gcall *call = dyn_cast <gcall *> (gsi_stmt (gsi)))
+	if (gimple_call_must_tail_p (call)
+	    && !gimple_call_must_tail_nodiag_p (call))
+	  return true;
+  return false;
+}
+
 /* Split function at SPLIT_POINT.  */
 
 static void
@@ -1510,7 +1527,15 @@ split_function (basic_block return_bb, class split_point *split_point,
       }
   call = gimple_build_call_vec (node->decl, args_to_pass);
   if (cur_node->get_fun ()->has_musttail && !add_tsan_func_exit)
-    gimple_call_set_must_tail (call, true);
+    {
+      gimple_call_set_must_tail (call, true);
+      /* If none of the must tail calls asks for failure to be diagnosed
+	 (e.g. because they were all requested by the compiler), do not
+	 diagnose failure to tail call the split part either.  */
+      if (!has_diag_musttail_call_p (cur_node->get_fun ())
+	  && !has_diag_musttail_call_p (DECL_STRUCT_FUNCTION (node->decl)))
+	gimple_call_set_must_tail_nodiag (call, true);
+    }
   gimple_set_block (call, DECL_INITIAL (current_function_decl));
   args_to_pass.release ();
 

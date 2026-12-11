@@ -146,6 +146,7 @@ enum gf_mask {
     GF_CALL_ALLOCA_FOR_VAR	= 1 << 5,
     GF_CALL_INTERNAL		= 1 << 6,
     GF_CALL_CTRL_ALTERING       = 1 << 7,
+    GF_CALL_MUST_TAIL_NODIAG	= 1 << 8,
     GF_CALL_MUST_TAIL_CALL	= 1 << 9,
     GF_CALL_BY_DESCRIPTOR	= 1 << 10,
     GF_CALL_NOCF_CHECK		= 1 << 11,
@@ -3491,6 +3492,28 @@ inline bool
 gimple_call_must_tail_p (const gcall *s)
 {
   return (s->subcode & GF_CALL_MUST_TAIL_CALL) != 0;
+}
+
+/* Mark (or clear) call statement S, which requires tail call optimization,
+   as one for which the compiler rather than the user requested it: if the
+   tail call cannot be done, emit a normal call without diagnosing it.  */
+
+inline void
+gimple_call_set_must_tail_nodiag (gcall *s, bool nodiag_p)
+{
+  if (nodiag_p)
+    s->subcode |= GF_CALL_MUST_TAIL_NODIAG;
+  else
+    s->subcode &= ~GF_CALL_MUST_TAIL_NODIAG;
+}
+
+/* Return true if call statement S requires tail call optimization, but
+   failure to do it must not be diagnosed.  */
+
+inline bool
+gimple_call_must_tail_nodiag_p (const gcall *s)
+{
+  return (s->subcode & GF_CALL_MUST_TAIL_NODIAG) != 0;
 }
 
 /* If RETURN_SLOT_OPT_P is true mark GIMPLE_CALL S as valid for return

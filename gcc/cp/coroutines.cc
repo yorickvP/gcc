@@ -2966,9 +2966,14 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
     (loc, builtin_decl_explicit (BUILT_IN_CORO_RESUME), 1, addr);
 
   /* In order to support an arbitrary number of coroutine continuations,
-     we must tail call them.  However, some targets do not support indirect
-     tail calls to arbitrary callees.  See PR94359.  */
-  CALL_EXPR_TAILCALL (resume) = true;
+     we must tail call them, at all optimization levels (PR100897).
+     However, some targets do not support indirect tail calls to arbitrary
+     callees (PR94359, PR94794), and some options or constructs (e.g. a
+     call to setjmp in the coroutine body) prevent the tail call.  So ask
+     for a tail call that is made whenever possible, but that silently
+     falls back to a normal call rather than causing an error.  */
+  CALL_EXPR_MUST_TAIL_CALL (resume) = true;
+  CALL_EXPR_MUST_TAIL_NODIAG (resume) = true;
   finish_expr_stmt (resume);
 
   r = build_stmt (loc, RETURN_EXPR, NULL);
