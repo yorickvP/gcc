@@ -1172,6 +1172,11 @@ maybe_add_lambda_conv_op (tree type)
   tree callop = lambda_function (type);
   tree lam = CLASSTYPE_LAMBDA_EXPR (type);
 
+  /* If the closure type has been completed already, we have been called
+     before that, see finish_lambda_function.  */
+  if (COMPLETE_TYPE_P (type))
+    return;
+
   if (LAMBDA_EXPR_CAPTURE_LIST (lam) != NULL_TREE
       || LAMBDA_EXPR_DEFAULT_CAPTURE_MODE (lam) != CPLD_NONE
       /* CWG2561 ...and no explicit object parameter.  */
@@ -1993,6 +1998,27 @@ finish_lambda_function (tree body)
   finish_function_body (body);
 
   prune_lambda_captures (cur_stmt_list);
+
+  /* The ramp of a coroutine does overload resolution for the promise
+     constructor and the allocation function with the closure object as an
+     argument, so the closure type has to be complete before finish_function
+     transforms the coroutine, as it would be for any other member function
+     (PR c++/115731).  The captures are final now, so we can complete it
+     here, after adding the conversion to pointer to function (which
+     cannot be added to a complete class).  If the return type is still to
+     be deduced, that is an error that finish_function diagnoses.  */
+  tree fco = current_function_decl;
+  if (flag_coroutines
+      && DECL_COROUTINE_P (fco)
+      && !processing_template_decl
+      && !undeduced_auto_decl (fco))
+    {
+      tree type = DECL_CONTEXT (fco);
+      gcc_checking_assert (LAMBDA_TYPE_P (type)
+			   && current_class_type == type);
+      maybe_add_lambda_conv_op (type);
+      finish_lambda_type_early (type);
+    }
 
   /* Finish the function and generate code for it if necessary.  */
   tree fn = finish_function (/*inline_p=*/true);

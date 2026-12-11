@@ -8276,8 +8276,11 @@ propagate_class_warmth_attribute (tree t)
 	maybe_propagate_warmth_attributes (STRIP_TEMPLATE (f), t);
 }
 
-tree
-finish_struct (tree t, tree attributes)
+/* Subroutine of finish_struct: do everything that is needed to complete the
+   definition of T, with ATTRIBUTES, except leaving its scope.  */
+
+static void
+finish_struct_definition (tree t, tree attributes)
 {
   location_t saved_loc = input_location;
 
@@ -8392,6 +8395,30 @@ finish_struct (tree t, tree attributes)
   input_location = saved_loc;
 
   TYPE_BEING_DEFINED (t) = 0;
+}
+
+/* Complete the closure type T of a lambda whose call operator is still
+   being defined, see finish_lambda_function.  We are still in the scope of
+   T; finish_struct will leave it.  */
+
+void
+finish_lambda_type_early (tree t)
+{
+  gcc_checking_assert (LAMBDA_TYPE_P (t) && TYPE_BEING_DEFINED (t)
+		       && !COMPLETE_TYPE_P (t) && !processing_template_decl);
+  finish_struct_definition (t, NULL_TREE);
+}
+
+/* Finish the definition of class T, with ATTRIBUTES, and leave its
+   scope.  */
+
+tree
+finish_struct (tree t, tree attributes)
+{
+  /* The closure type of a lambda might have been completed already, by
+     finish_lambda_type_early.  */
+  if (!(LAMBDA_TYPE_P (t) && COMPLETE_TYPE_P (t) && !TYPE_BEING_DEFINED (t)))
+    finish_struct_definition (t, attributes);
 
   if (current_class_type)
     popclass ();

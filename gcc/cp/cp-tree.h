@@ -7531,6 +7531,7 @@ extern tree outermost_open_class		(void);
 extern tree current_nonlambda_class_type	(void);
 extern tree finish_struct			(tree, tree);
 extern void finish_struct_1			(tree);
+extern void finish_lambda_type_early		(tree);
 extern int resolves_to_fixed_type_p		(tree, int * = NULL);
 extern bool typeid_evaluated_p (tree, int * = nullptr);
 extern void init_class_processing		(void);
