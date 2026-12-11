@@ -3155,6 +3155,25 @@ finish_stmt_expr_expr (tree expr, tree stmt_expr)
   return stmt_expr;
 }
 
+/* tree-walk callback that returns an await expression or a co_return
+   statement.  */
+
+static tree
+find_await_or_co_return_r (tree *tp, int *walk_subtrees, void *)
+{
+  switch (TREE_CODE (*tp))
+    {
+    case CO_AWAIT_EXPR:
+    case CO_YIELD_EXPR:
+    case CO_RETURN_EXPR:
+      return *tp;
+    default:
+      if (TYPE_P (*tp))
+	*walk_subtrees = 0;
+      return NULL_TREE;
+    }
+}
+
 /* Finish a statement-expression.  EXPR should be the value returned
    by the previous begin_stmt_expr.  Returns an expression
    representing the statement-expression.  */
@@ -3175,6 +3194,30 @@ finish_stmt_expr (tree stmt_expr, bool has_no_scope)
 
   type = TREE_TYPE (stmt_expr);
   result = pop_stmt_list (stmt_expr);
+
+  /* A statement-expression written by the user that contains an await
+     expression or a co_return statement is evaluated by the coroutine
+     transformation as a series of statements of its own (see
+     flatten_stmt_expr_p), which needs to tell it apart from an operand
+     of the enclosing expression.  If it has only one statement, pop_stmt_list
+     has replaced the list by that statement (unless the list also has debug
+     statements); put it back, so that the representation does not depend on
+     the number of statements, or on -g.  */
+  if (!processing_template_decl
+      && !has_no_scope
+      && TREE_CODE (result) != STATEMENT_LIST
+      && TREE_CODE (result) != BIND_EXPR
+      && current_function_decl
+      && DECL_LANG_SPECIFIC (current_function_decl)
+      && DECL_COROUTINE_P (current_function_decl)
+      && cp_walk_tree_without_duplicates (&result, find_await_or_co_return_r,
+					  NULL))
+    {
+      tree list = alloc_stmt_list ();
+      append_to_statement_list_force (result, &list);
+      result = list;
+    }
+
   TREE_TYPE (result) = type;
 
   if (processing_template_decl)

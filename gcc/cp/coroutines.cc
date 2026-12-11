@@ -4224,7 +4224,9 @@ flatten_insert_stmts (coro_flatten_data *fd, vec<tree> &stmts)
    await_statement_walker then processes in the same way as any other
    statements (see flatten_stmt_expr).  This does not include the lists that
    the front end makes to carry out part of a full expression, which are
-   handled by flatten_insert_stmts.  */
+   handled by flatten_insert_stmts.  finish_stmt_expr makes sure that the
+   body of such a statement-expression is a BIND_EXPR or a STATEMENT_LIST,
+   even when it has only one statement.  */
 
 static bool
 flatten_stmt_expr_p (tree expr)
@@ -4926,11 +4928,12 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  tree var_type = TREE_TYPE (var);
 	  tree cond = COND_EXPR_COND (old_expr);
 	  /* We are allowed a void type throw in one or both of the cond
-	     expr arms.  */
+	     expr arms.  An arm can also be a statement-expression (with or
+	     without an await expression), whose value then initializes (or
+	     is assigned to) VAR.  */
 	  tree then_cl = COND_EXPR_THEN (old_expr);
 	  if (!VOID_TYPE_P (TREE_TYPE (then_cl)))
 	    {
-	      gcc_checking_assert (TREE_CODE (then_cl) != STATEMENT_LIST);
 	      /* The arms can be bit-fields that have a narrower type.  */
 	      then_cl = convert_bitfield_to_declared_type (then_cl);
 	      if (init_expr)
@@ -4941,7 +4944,6 @@ flatten_await_stmt (var_nest_node *n, hash_set<tree> *promoted,
 	  tree else_cl = COND_EXPR_ELSE (old_expr);
 	  if (!VOID_TYPE_P (TREE_TYPE (else_cl)))
 	    {
-	      gcc_checking_assert (TREE_CODE (else_cl) != STATEMENT_LIST);
 	      else_cl = convert_bitfield_to_declared_type (else_cl);
 	      if (init_expr)
 		else_cl = cp_build_init_expr (var, else_cl);
