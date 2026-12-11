@@ -2272,11 +2272,16 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
 			   LOOKUP_NORMAL, NULL, tf_warning_or_error));
   release_tree_vector (args);
   {
+    /* Take the function type from the call rather than from the callee
+       FUNCTION_DECL: there is none for a virtual await_suspend, which is
+       called through an OBJ_TYPE_REF (c++/125289).  */
     tree fn = get_callee_fndecl (susp_call);
-    int argno = 0 + DECL_OBJECT_MEMBER_FUNCTION_P (fn);
+    tree fntype = TREE_TYPE (TREE_TYPE (CALL_EXPR_FN (susp_call)));
+    int argno = (TREE_CODE (fntype) == METHOD_TYPE
+		 || (fn && DECL_XOBJ_MEMBER_FUNCTION_P (fn)));
     tree &arg = CALL_EXPR_ARG (susp_call, argno);
     /* Handle await_suspend taking an unusual type (c++/123975).  */
-    tree type = TYPE_ARG_TYPES (TREE_TYPE (fn));
+    tree type = TYPE_ARG_TYPES (fntype);
     type = TREE_VALUE (chain_index (argno, type));
     hfa = perform_implicit_conversion (type, hfa, tf_warning_or_error);
     hfa = convert_for_arg_passing (type, hfa, tf_warning_or_error);
