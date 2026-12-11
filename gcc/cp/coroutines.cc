@@ -6198,9 +6198,10 @@ register_bind_scope (tree bind, vec<tree *> &inner,
       local_var.field_id = coro_make_frame_entry (field_list, buf,
 						  lvtype, lvd->loc);
       local_var.field_decl = *field_list;
-      /* Keep any alignment the user asked for (with alignas or the aligned
-	 attribute), which can be more than that of the type.  */
-      if (DECL_USER_ALIGN (lvar))
+      /* The frame field replaces the variable, so it must keep any extra
+	 alignment that was requested for the variable (as opposed to its
+	 type), with alignas or the aligned attribute.  */
+      if (DECL_USER_ALIGN (lvar) && DECL_ALIGN (lvar) > TYPE_ALIGN (lvtype))
 	{
 	  SET_DECL_ALIGN (local_var.field_decl, DECL_ALIGN (lvar));
 	  DECL_USER_ALIGN (local_var.field_decl) = true;
@@ -7000,16 +7001,84 @@ build_coroutine_frame_alloc_expr (tree promise_type, tree orig_fn_decl,
   return new_fn_call;
 }
 
-/* Build an expression to delete the coroutine state frame.  */
+/* The coroutine state is allocated by calling an allocation function without
+   an alignment argument, so all that we can assume about the storage it
+   returns is that it is aligned to __STDCPP_DEFAULT_NEW_ALIGNMENT__
+   ([basic.stc.dynamic.allocation] / 3).  If the frame type FRAME_TYPE needs
+   more than that, the ramp allocates extra space and places the frame at
+   a suitably aligned address in it; the coroutine handle must point to the
+   start of the frame, and the promise must be at a fixed offset from it, so
+   the padding has to go in front of the frame.  The pointer returned by the
+   allocation function, which we need in order to free the storage, is
+   stored just in front of the frame.
+
+   If FRAME_TYPE needs this, return the number of bytes that we allocate in
+   addition to its size, otherwise return 0.  If NEW_ALIGN and SKIP are not
+   null, set *NEW_ALIGN to the alignment that we assume for the allocated
+   storage and *SKIP to the number of bytes that we skip at its start before
+   looking for an aligned address, to make room for the pointer.  */
+
+static unsigned HOST_WIDE_INT
+coro_frame_extra_alloc (tree frame_type,
+			unsigned HOST_WIDE_INT *new_align = NULL,
+			unsigned HOST_WIDE_INT *skip = NULL)
+{
+  unsigned HOST_WIDE_INT align = TYPE_ALIGN_UNIT (frame_type);
+  unsigned HOST_WIDE_INT n = (aligned_new_threshold > 0
+			      ? (unsigned HOST_WIDE_INT) aligned_new_threshold
+			      : malloc_alignment () / BITS_PER_UNIT);
+  if (align <= n)
+    return 0;
+  /* With FRAME = ALLOC + SKIP + ALIGN - ((ALLOC + SKIP) & (ALIGN - N)), the
+     frame is aligned and starts at least N bytes after ALLOC + SKIP, which
+     leaves room for the pointer if SKIP + N >= sizeof (void *).  Then FRAME
+     + size of the frame is at most ALLOC + SKIP + ALIGN + size of the frame.
+     SKIP is 0 unless N is smaller than a pointer.  */
+  unsigned HOST_WIDE_INT psize = tree_to_uhwi (TYPE_SIZE_UNIT (ptr_type_node));
+  unsigned HOST_WIDE_INT s = ROUND_UP (psize, n) - n;
+  if (new_align)
+    *new_align = n;
+  if (skip)
+    *skip = s;
+  return align + s;
+}
+
+/* Return an lvalue for the slot in front of the coroutine frame pointed to
+   by CORO_FP, which holds the pointer returned by the allocation function
+   if the frame has been over-allocated, see coro_frame_extra_alloc.  */
+
+static tree
+coro_frame_alloc_ptr_slot (location_t loc, tree coro_fp)
+{
+  tree ptr_ptr_type = build_pointer_type (ptr_type_node);
+  tree slot = fold_convert_loc (loc, ptr_ptr_type, coro_fp);
+  slot = fold_build_pointer_plus_hwi_loc (loc, slot,
+					  -int_size_in_bytes (ptr_type_node));
+  return build_fold_indirect_ref_loc (loc, slot);
+}
+
+/* Build an expression to delete the coroutine state frame pointed to by
+   CORO_FP, which has size FRAME_SIZE.  */
 
 static tree
 build_coroutine_frame_delete_expr (tree coro_fp, tree frame_size,
 				   tree promise_type, location_t loc)
 {
+  /* If the frame was over-allocated so that it could be aligned, we have to
+     pass the pointer and the size that the allocation function returned and
+     was called with.  */
+  tree frame_type = TREE_TYPE (TREE_TYPE (coro_fp));
+  tree alloc_ptr = coro_fp;
+  if (unsigned HOST_WIDE_INT extra = coro_frame_extra_alloc (frame_type))
+    {
+      alloc_ptr = coro_frame_alloc_ptr_slot (loc, coro_fp);
+      frame_size = size_binop_loc (loc, PLUS_EXPR, frame_size,
+				   size_int (extra));
+    }
   /* Cast the frame pointer to a pointer to promise so that the build op
      delete call will search the promise.  */
   tree pptr_type = build_pointer_type (promise_type);
-  tree frame_arg = build1_loc (loc, CONVERT_EXPR, pptr_type, coro_fp);
+  tree frame_arg = build1_loc (loc, CONVERT_EXPR, pptr_type, alloc_ptr);
   /* [dcl.fct.def.coroutine] / 12 sentence 3:
      If both a usual deallocation function with only a pointer parameter and
      a usual deallocation function with both a pointer parameter and a size
@@ -7134,9 +7203,37 @@ cp_coroutine_transform::build_ramp_function ()
     = build_call_expr_internal_loc (loc, IFN_CO_FRAME, size_type_node, 2,
 				    frame_size,
 				    build_zero_cst (frame_ptr_type));
+
+  /* If the frame needs more alignment than the allocation function provides,
+     allocate extra space so that we can align it.  */
+  unsigned HOST_WIDE_INT new_align = 0, skip = 0;
+  unsigned HOST_WIDE_INT extra_alloc
+    = coro_frame_extra_alloc (frame_type, &new_align, &skip);
+  if (extra_alloc)
+    resizeable = build2_loc (loc, PLUS_EXPR, size_type_node, resizeable,
+			     build_int_cst (size_type_node, extra_alloc));
   CALL_EXPR_ARG (new_fn_call, 0) = resizeable;
-  tree allocated = build1 (CONVERT_EXPR, frame_ptr_type, new_fn_call);
-  tree r = cp_build_init_expr (coro_fp, allocated);
+
+  /* If we need to align the frame, keep the pointer returned by the
+     allocation function in ALLOC_PTR, and compute the frame pointer from it
+     once we know that the allocation succeeded.  */
+  tree alloc_ptr = NULL_TREE;
+  tree r;
+  if (extra_alloc)
+    {
+      alloc_ptr = coro_build_artificial_var (loc, "_Coro_alloc_ptr",
+					     ptr_type_node, orig_fn_decl,
+					     NULL_TREE);
+      alloc_ptr = pushdecl (alloc_ptr);
+      add_decl_expr (alloc_ptr);
+      r = build1 (CONVERT_EXPR, ptr_type_node, new_fn_call);
+      r = cp_build_init_expr (alloc_ptr, r);
+    }
+  else
+    {
+      tree allocated = build1 (CONVERT_EXPR, frame_ptr_type, new_fn_call);
+      r = cp_build_init_expr (coro_fp, allocated);
+    }
   finish_expr_stmt (r);
 
   /* If the user provided a method to return an object on alloc fail, then
@@ -7152,11 +7249,32 @@ cp_coroutine_transform::build_ramp_function ()
 	 control to the caller of the coroutine and the return value is
 	 obtained by a call to T::get_return_object_on_allocation_failure(),
 	 where T is the promise type.  */
-      tree cond = build1 (CONVERT_EXPR, frame_ptr_type, nullptr_node);
-      cond = build2 (NE_EXPR, boolean_type_node, coro_fp, cond);
+      tree ptr = alloc_ptr ? alloc_ptr : coro_fp;
+      tree cond = build1 (CONVERT_EXPR, TREE_TYPE (ptr), nullptr_node);
+      cond = build2 (NE_EXPR, boolean_type_node, ptr, cond);
       grooaf_if_stmt = begin_if_stmt ();
       finish_if_stmt_cond (cond, grooaf_if_stmt);
       alloc_ok_scope = begin_compound_stmt (BCS_NORMAL);
+    }
+
+  if (alloc_ptr)
+    {
+      /* Place the frame at the first address that is suitably aligned and
+	 leaves room in front of it for ALLOC_PTR (see coro_frame_extra_alloc
+	 for the details), and store ALLOC_PTR there, for the deallocation.  */
+      unsigned HOST_WIDE_INT align = TYPE_ALIGN_UNIT (frame_type);
+      tree addr = fold_convert (pointer_sized_int_node, alloc_ptr);
+      addr = fold_convert (sizetype, addr);
+      addr = size_binop (PLUS_EXPR, addr, size_int (skip));
+      tree offset = size_binop (BIT_AND_EXPR, addr,
+				size_int (align - new_align));
+      offset = size_binop (MINUS_EXPR, size_int (skip + align), offset);
+      r = fold_build_pointer_plus_loc (loc, alloc_ptr, offset);
+      r = cp_build_init_expr (coro_fp, fold_convert (frame_ptr_type, r));
+      finish_expr_stmt (r);
+      r = build2_loc (loc, MODIFY_EXPR, ptr_type_node,
+		      coro_frame_alloc_ptr_slot (loc, coro_fp), alloc_ptr);
+      finish_expr_stmt (r);
     }
 
   /* Dereference the frame pointer, to use in member access code.  */
