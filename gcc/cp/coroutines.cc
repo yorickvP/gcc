@@ -6800,6 +6800,10 @@ cp_coroutine_transform::cp_coroutine_transform (tree _orig_fn, bool _inl)
     tree fr_name = get_fn_local_identifier (orig_fn_decl, "Frame");
     frame_type = xref_tag (record_type, fr_name);
     DECL_CONTEXT (TYPE_NAME (frame_type)) = DECL_CONTEXT (orig_fn_decl);
+    /* The frame type is an implementation detail; it is only accessed via
+       the ramp, actor and destroy functions.  Mark it as artificial so that
+       we do not warn about its layout or the linkage of its fields.  */
+    TYPE_ARTIFICIAL (frame_type) = true;
     frame_ptr_type = build_pointer_type (frame_type);
     act_des_fn_type
       = build_function_type_list (void_type_node, frame_ptr_type, NULL_TREE);

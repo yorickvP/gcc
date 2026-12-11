@@ -3576,7 +3576,10 @@ constrain_class_visibility (tree type)
 
   int vis = type_visibility (type);
 
+  /* Don't warn about compiler-generated types, such as coroutine frames;
+     the user cannot do anything about their fields.  */
   if (vis == VISIBILITY_ANON
+      || TYPE_ARTIFICIAL (type)
       || DECL_IN_SYSTEM_HEADER (TYPE_MAIN_DECL (type)))
     return;
 
