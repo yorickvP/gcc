@@ -1116,6 +1116,12 @@ maybe_warn_nodiscard (tree expr, impl_conv_void implicit)
   tree call = expr;
   if (TREE_CODE (expr) == TARGET_EXPR)
     call = TARGET_EXPR_INITIAL (expr);
+  /* If await_resume returns a class prvalue, the TARGET_EXPR is initialized
+     by the CO_AWAIT_EXPR; what is discarded is the result of the
+     await_resume call.  */
+  if (TREE_CODE (call) == CO_AWAIT_EXPR)
+    if (tree awr = co_await_get_resume_call (call))
+      call = awr;
   location_t loc = cp_expr_loc_or_input_loc (call);
   tree callee = cp_get_callee (call);
   if (!callee || !TREE_TYPE (callee))
