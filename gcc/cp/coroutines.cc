@@ -5942,6 +5942,16 @@ coro_strip_debug_stmt_list (tree *stmt, int *do_subtree, void *)
       *do_subtree = 0;
       return NULL_TREE;
     }
+  /* The statements that a cleanup applies to are in a list that
+     pop_stmt_list does not simplify (see push_cleanup); it is kept when it
+     has a single statement, which can be the one that gives the value of
+     the statement-expression.  */
+  bool keep_list = false;
+  if (TREE_CODE (list) == CLEANUP_STMT)
+    {
+      list = CLEANUP_BODY (list);
+      keep_list = true;
+    }
   if (TREE_CODE (list) != STATEMENT_LIST)
     return NULL_TREE;
   tree single = NULL_TREE;
@@ -5958,6 +5968,19 @@ coro_strip_debug_stmt_list (tree *stmt, int *do_subtree, void *)
       || cp_walk_tree_without_duplicates (&single, find_await_or_return,
 					  NULL))
     return NULL_TREE;
+  if (keep_list
+      /* A statement with a value, in a list that does not have one.  */
+      || (VOID_TYPE_P (TREE_TYPE (list))
+	  && TREE_TYPE (single)
+	  && !VOID_TYPE_P (TREE_TYPE (single))))
+    {
+      for (tree_stmt_iterator i = tsi_start (list); !tsi_end_p (i);)
+	if (TREE_CODE (tsi_stmt (i)) == DEBUG_BEGIN_STMT)
+	  tsi_delink (&i);
+	else
+	  tsi_next (&i);
+      return NULL_TREE;
+    }
   /* As finish_stmt_expr does for the statement alone.  */
   TREE_TYPE (single) = TREE_TYPE (list);
   *stmt = single;
