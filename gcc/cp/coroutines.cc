@@ -774,7 +774,8 @@ ensure_coro_initialized (location_t loc)
   return true;
 }
 
-/* Try to get the coroutine traits class.  */
+/* Try to get the coroutine traits class.  Returns error_mark_node if it
+   cannot be instantiated; that has then been diagnosed already.  */
 static tree
 coro_get_traits_class (tree fndecl, location_t loc)
 {
@@ -784,7 +785,12 @@ coro_get_traits_class (tree fndecl, location_t loc)
   coroutine_info *coro_info = get_or_insert_coroutine_info (fndecl);
   auto& traits_type = coro_info->traits_type;
   if (!traits_type)
-    traits_type = instantiate_coro_traits (fndecl, loc);
+    {
+      traits_type = instantiate_coro_traits (fndecl, loc);
+      /* Remember the failure, so that we only diagnose it once.  */
+      if (!traits_type)
+	traits_type = error_mark_node;
+    }
   return traits_type;
 }
 
@@ -810,6 +816,10 @@ coro_promise_type_found_p (tree fndecl, location_t loc)
 	 signature we have - coroutine_traits <R, ...>  */
 
       tree templ_class = coro_get_traits_class (fndecl, loc);
+
+      /* We have already diagnosed a failure to instantiate the traits.  */
+      if (templ_class == error_mark_node)
+	return false;
 
       /* Find the promise type for that.  */
       coro_info->promise_type = find_promise_type (templ_class);
