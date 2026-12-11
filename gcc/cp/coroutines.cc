@@ -4482,8 +4482,12 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
       if (tree init = TREE_OPERAND (expr, 2))
 	{
 	  tree var = TREE_OPERAND (expr, 1);
-	  bool already_present = fd->promoted->add (var);
-	  gcc_checking_assert (!already_present);
+	  /* The variable for the awaiter is declared (and destroyed at the end
+	     of the full expression) by the node that initializes it; unless
+	     its lifetime has been extended (see extend_awaiter_temp), in which
+	     case it already belongs to an enclosing scope and
+	     maybe_promote_temps has added it to PROMOTED.  */
+	  tree node_var = fd->promoted->add (var) ? NULL_TREE : var;
 	  /* The original form of the operand is only kept for diagnostics,
 	     but it is still found by walk_tree.  The initializer is usually
 	     built from it without a copy, so it can share any await
@@ -4508,7 +4512,8 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 			 cleanup for it, unless the one for the temporary also
 			 has to clean up a variable that the statement is
 			 initializing (see wrap_temporary_cleanups).  */
-		      if (coro_wrapped_cleanup_p (TARGET_EXPR_CLEANUP (inner))
+		      if (node_var
+			  && coro_wrapped_cleanup_p (TARGET_EXPR_CLEANUP (inner))
 			  && same_type_p (TREE_TYPE (var), TREE_TYPE (inner)))
 			{
 			  cleanup = TARGET_EXPR_CLEANUP (inner);
@@ -4527,7 +4532,7 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 		break;
 	    }
 	  TREE_OPERAND (expr, 2) = NULL_TREE;
-	  flatten_insert_node (fd, var, init, cleanup);
+	  flatten_insert_node (fd, node_var, init, cleanup);
 	}
       return;
 
@@ -5240,14 +5245,35 @@ struct coro_unscoped_decls
   vec<tree, va_gc> *bind_stack;	/* The scopes that enclose the statement.  */
   hash_set<tree> *scoped;	/* The variables that belong to those.  */
   hash_set<tree> *unscoped;	/* The variables that we find.  */
+  hash_set<tree> *declared;	/* Awaiters that belong to those scopes.  */
 };
+
+/* Return true if DECL belongs to one of the scopes in DATA.  */
+
+static bool
+coro_scoped_decl_p (coro_unscoped_decls *data, tree decl)
+{
+  if (!data->scoped)
+    {
+      data->scoped = new hash_set<tree>;
+      for (tree bind : data->bind_stack)
+	for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
+	  data->scoped->add (v);
+    }
+  return data->scoped->contains (decl);
+}
 
 /* tree-walk callback to find variables that are declared by a statement but
    do not belong to any scope.  These are temporaries made by the compiler
    that are only used within the statement; for example, the pointer to the
    element being initialized by build_vec_init.  That is OK when the whole
    statement is evaluated within one activation of a function, but in our
-   case there could be a suspension between the uses of such a variable.  */
+   case there could be a suspension between the uses of such a variable.
+
+   Also find the await expressions whose awaiter is a variable that belongs
+   to an enclosing scope; that is an awaiter in a for-range-initializer, whose
+   lifetime has been extended to the end of the loop (see
+   extend_awaiter_temp).  */
 
 static tree
 coro_find_unscoped_decls (tree *stmt, int *do_subtree, void *d)
@@ -5259,20 +5285,22 @@ coro_find_unscoped_decls (tree *stmt, int *do_subtree, void *d)
       *do_subtree = 0;
       return NULL_TREE;
     }
+  if (TREE_CODE (*stmt) == CO_AWAIT_EXPR)
+    {
+      tree var = TREE_OPERAND (*stmt, 1);
+      if (TREE_OPERAND (*stmt, 2)
+	  && VAR_P (var)
+	  && coro_scoped_decl_p (data, var))
+	data->declared->add (var);
+      return NULL_TREE;
+    }
   if (TREE_CODE (*stmt) != DECL_EXPR)
     return NULL_TREE;
   *do_subtree = 0;
   tree decl = DECL_EXPR_DECL (*stmt);
   if (!VAR_P (decl) || TREE_STATIC (decl) || DECL_EXTERNAL (decl))
     return NULL_TREE;
-  if (!data->scoped)
-    {
-      data->scoped = new hash_set<tree>;
-      for (tree bind : data->bind_stack)
-	for (tree v = BIND_EXPR_VARS (bind); v; v = DECL_CHAIN (v))
-	  data->scoped->add (v);
-    }
-  if (!data->scoped->contains (decl))
+  if (!coro_scoped_decl_p (data, decl))
     data->unscoped->add (decl);
   return NULL_TREE;
 }
@@ -5322,8 +5350,11 @@ maybe_promote_temps (tree *stmt, void *d)
   hash_set<tree> promoted_vars;
   hash_set<tree> used_temps;
   /* Any variable that is declared by the statement without belonging to a
-     scope is going to be declared in the one that we make.  */
-  coro_unscoped_decls unscoped = { awpts->bind_stack, NULL, &promoted_vars };
+     scope is going to be declared in the one that we make.  An awaiter that
+     already belongs to a scope is not (flatten_expr recognizes it by its
+     presence in PROMOTED_VARS).  */
+  coro_unscoped_decls unscoped
+    = { awpts->bind_stack, NULL, &promoted_vars, &promoted_vars };
   cp_walk_tree (&root->init, coro_find_unscoped_decls, &unscoped, NULL);
   delete unscoped.scoped;
   flatten_await_stmt (root, &promoted_vars, &used_temps, NULL);

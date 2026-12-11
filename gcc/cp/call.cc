@@ -14359,6 +14359,76 @@ make_temporary_var_for_ref_to_temp (tree decl, tree type)
 
 static tree extend_temps_r (tree *, int *, void *);
 
+/* VAR is a temporary whose lifetime has been extended to that of a
+   variable, and INIT is the code to initialize it (if any).  If VAR needs a
+   cleanup, add it to CLEANUPS (to be pushed by cp_finish_decl), guarded by
+   *COND_GUARD if COND_GUARD is non-null, and return INIT changed so that
+   VAR is also cleaned up if anything that follows it in the initializer
+   throws.  */
+
+static tree
+set_up_extended_temp_cleanup (tree var, tree init,
+			      vec<tree, va_gc> **cleanups, tree *cond_guard)
+{
+  tree cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error);
+  if (cleanup)
+    {
+      if (cond_guard && cleanup != error_mark_node)
+	{
+	  if (*cond_guard == NULL_TREE)
+	    {
+	      *cond_guard = build_local_temp (boolean_type_node);
+	      /* Make it a variable of the current scope, which the cleanup
+		 belongs to; in a coroutine, it then lives in the frame like any
+		 other local variable (see register_local_var_uses).  */
+	      pushdecl (*cond_guard);
+	      add_decl_expr (*cond_guard);
+	      tree set = cp_build_modify_expr (UNKNOWN_LOCATION,
+					       *cond_guard, NOP_EXPR,
+					       boolean_false_node,
+					       tf_warning_or_error);
+	      finish_expr_stmt (set);
+	    }
+	  cleanup = build3 (COND_EXPR, void_type_node,
+			    *cond_guard, cleanup, NULL_TREE);
+	}
+      if (flag_exceptions && TREE_CODE (TREE_TYPE (var)) != ARRAY_TYPE)
+	{
+	  /* The normal cleanup for this extended variable isn't pushed
+	     until cp_finish_decl, so we need to retain a TARGET_EXPR
+	     to clean it up in case a later initializer throws
+	     (g++.dg/eh/ref-temp3.C).
+
+	     We don't do this for array temporaries because they have
+	     the array cleanup region from build_vec_init.
+
+	     Unlike maybe_push_temp_cleanup, we don't actually need a
+	     flag, but a TARGET_EXPR needs a TARGET_EXPR_SLOT.
+	     Perhaps this could use WITH_CLEANUP_EXPR instead, but
+	     gimplify.cc doesn't handle that, and front-end handling
+	     was removed in r8-1725 and r8-1818.
+
+	     Alternately it might be preferable to flatten an
+	     initialization with extended temps into a sequence of
+	     (non-full-expression) statements, so we could immediately
+	     push_cleanup here for only a single cleanup region, but we
+	     don't have a mechanism for that in the front-end, only the
+	     gimplifier.  */
+	  tree targ = get_internal_target_expr (boolean_true_node);
+	  TARGET_EXPR_CLEANUP (targ) = cleanup;
+	  CLEANUP_EH_ONLY (targ) = true;
+	  /* Don't actually initialize the bool.  */
+	  init = (!init ? void_node
+		  : convert_to_void (init, ICV_STATEMENT, tf_none));
+	  TARGET_EXPR_INITIAL (targ) = init;
+	  init = targ;
+	}
+      vec_safe_push (*cleanups, cleanup);
+    }
+  return init;
+}
+
+
 /* EXPR is the initializer for a variable DECL of reference or
    std::initializer_list type.  Create, push and return a new VAR_DECL
    for the initializer so that it will live as long as DECL.  Any
@@ -14453,61 +14523,9 @@ set_up_extended_ref_temp (tree decl, tree expr, vec<tree, va_gc> **cleanups,
       if (TREE_STATIC (var))
 	init = add_stmt_to_compound (init, register_dtor_fn (var));
       else
-	{
-	  /* ??? Instead of rebuilding the cleanup, we could replace the slot
-	     with var in TARGET_EXPR_CLEANUP (expr).  */
-	  tree cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error);
-	  if (cleanup)
-	    {
-	      if (cond_guard && cleanup != error_mark_node)
-		{
-		  if (*cond_guard == NULL_TREE)
-		    {
-		      *cond_guard = build_local_temp (boolean_type_node);
-		      add_decl_expr (*cond_guard);
-		      tree set = cp_build_modify_expr (UNKNOWN_LOCATION,
-						       *cond_guard, NOP_EXPR,
-						       boolean_false_node,
-						       tf_warning_or_error);
-		      finish_expr_stmt (set);
-		    }
-		  cleanup = build3 (COND_EXPR, void_type_node,
-				    *cond_guard, cleanup, NULL_TREE);
-		}
-	      if (flag_exceptions && TREE_CODE (TREE_TYPE (var)) != ARRAY_TYPE)
-		{
-		  /* The normal cleanup for this extended variable isn't pushed
-		     until cp_finish_decl, so we need to retain a TARGET_EXPR
-		     to clean it up in case a later initializer throws
-		     (g++.dg/eh/ref-temp3.C).
-
-		     We don't do this for array temporaries because they have
-		     the array cleanup region from build_vec_init.
-
-		     Unlike maybe_push_temp_cleanup, we don't actually need a
-		     flag, but a TARGET_EXPR needs a TARGET_EXPR_SLOT.
-		     Perhaps this could use WITH_CLEANUP_EXPR instead, but
-		     gimplify.cc doesn't handle that, and front-end handling
-		     was removed in r8-1725 and r8-1818.
-
-		     Alternately it might be preferable to flatten an
-		     initialization with extended temps into a sequence of
-		     (non-full-expression) statements, so we could immediately
-		     push_cleanup here for only a single cleanup region, but we
-		     don't have a mechanism for that in the front-end, only the
-		     gimplifier.  */
-		  tree targ = get_internal_target_expr (boolean_true_node);
-		  TARGET_EXPR_CLEANUP (targ) = cleanup;
-		  CLEANUP_EH_ONLY (targ) = true;
-		  /* Don't actually initialize the bool.  */
-		  init = (!init ? void_node
-			  : convert_to_void (init, ICV_STATEMENT, tf_none));
-		  TARGET_EXPR_INITIAL (targ) = init;
-		  init = targ;
-		}
-	      vec_safe_push (*cleanups, cleanup);
-	    }
-	}
+	/* ??? Instead of rebuilding the cleanup, we could replace the slot
+	   with var in TARGET_EXPR_CLEANUP (expr).  */
+	init = set_up_extended_temp_cleanup (var, init, cleanups, cond_guard);
 
       /* We must be careful to destroy the temporary only
 	 after its initialization has taken place.  If the
@@ -15074,6 +15092,34 @@ struct extend_temps_data
   hash_map<tree, tree> *var_map; // For remapping extended temps.
 };
 
+/* AW is a co_await in a for-range-initializer, whose temporaries are being
+   extended with the data D.  If the await expression creates the awaiter
+   (rather than using an existing object), that is a temporary too
+   ([expr.await]/3.4), so replace the variable that build_co_await made for
+   it with an extended temporary, declared in the current scope; the
+   coroutine transformation then leaves its lifetime alone.  */
+
+static void
+extend_awaiter_temp (tree aw, extend_temps_data *d)
+{
+  tree init = TREE_OPERAND (aw, 2);
+  if (!init || TREE_CODE (init) != INIT_EXPR)
+    return;
+  tree e_var = TREE_OPERAND (init, 0);
+  if (!VAR_P (e_var)
+      || e_var != TREE_OPERAND (aw, 1)
+      || TYPE_REF_P (TREE_TYPE (e_var)))
+    return;
+  tree var = make_temporary_var_for_ref_to_temp (d->decl, TREE_TYPE (e_var));
+  layout_decl (var, 0);
+  for (int i = 1; i <= 3; ++i)
+    replace_decl (&TREE_OPERAND (aw, i), e_var, var);
+  add_decl_expr (var);
+  TREE_OPERAND (aw, 2)
+    = set_up_extended_temp_cleanup (var, TREE_OPERAND (aw, 2), d->cleanups,
+				    d->cond_guard);
+}
+
 /* Tree walk function for extend_all_temps.  Generally parallel to
    extend_ref_init_temps_1, but adapted for walk_tree.  */
 
@@ -15105,6 +15151,7 @@ extend_temps_r (tree *tp, int *walk_subtrees, void *data)
   if (TREE_CODE (*tp) == CO_AWAIT_EXPR)
     {
       cp_walk_tree (&TREE_OPERAND (*tp, 2), extend_temps_r, d, nullptr);
+      extend_awaiter_temp (*tp, d);
       *walk_subtrees = 0;
       return NULL_TREE;
     }
