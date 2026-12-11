@@ -1059,6 +1059,65 @@ lookup_promise_method (tree fndecl, tree member_id, location_t loc,
   return pm_memb;
 }
 
+/* Build the call OBJECT.MEMBER (ARGS), where MEMBER is the result of looking
+   up a member of the class type of OBJECT, which is one of the members that
+   the coroutine transformation calls (such as return_value in the promise
+   or await_suspend in the awaiter).  ARGS may be NULL for an empty argument
+   list.  If FN_P is non-null, set it to the function called, if known.
+
+   The standard specifies these calls as expressions like
+   'p.return_value (e)', so MEMBER does not have to be a member function: a
+   data member that is a pointer to function or an object with an operator()
+   will do as well (c++/122857).  */
+
+static tree
+coro_build_member_call (tree object, tree member, vec<tree, va_gc> **args,
+			tree *fn_p, tsubst_flags_t complain)
+{
+  if (fn_p)
+    *fn_p = NULL_TREE;
+  if (BASELINK_P (member))
+    return build_new_method_call (object, member, args, NULL_TREE,
+				  LOOKUP_NORMAL, fn_p, complain);
+
+  tree expr = build_class_member_access_expr (object, member, NULL_TREE,
+					      /*preserve_reference=*/false,
+					      complain);
+  if (expr == error_mark_node)
+    return error_mark_node;
+  releasing_vec empty;
+  int errs = errorcount;
+  expr = finish_call_expr (expr, args ? args : &empty,
+			   /*disallow_virtual=*/false, /*koenig_p=*/false,
+			   complain);
+  if (expr == error_mark_node && errorcount > errs && DECL_P (member))
+    inform (DECL_SOURCE_LOCATION (member), "%q#D declared here", member);
+  if (fn_p && expr != error_mark_node)
+    if (tree call = extract_call_expr (expr))
+      *fn_p = cp_get_callee_fndecl_nofold (call);
+  return expr;
+}
+
+/* Return the return type of the function called by CALL, a call built by
+   coro_build_member_call that calls FN (which can be null).  */
+
+static tree
+coro_call_return_type (tree call, tree fn)
+{
+  if (fn)
+    return TREE_TYPE (TREE_TYPE (fn));
+  /* A call through a pointer to function.  */
+  if (tree c = extract_call_expr (call))
+    {
+      tree fntype = TREE_TYPE (cp_get_callee (c));
+      if (fntype && INDIRECT_TYPE_P (fntype))
+	fntype = TREE_TYPE (fntype);
+      if (fntype && FUNC_OR_METHOD_TYPE_P (fntype))
+	return TREE_TYPE (fntype);
+    }
+  return TREE_TYPE (call);
+}
+
 /* Build an expression of the form p.method (args) where the p is a promise
    object for the current coroutine.
    OBJECT is the promise object instance to use, it may be NULL, in which case
@@ -1082,22 +1141,7 @@ coro_build_promise_expression (tree fn, tree promise_obj, tree member_id,
   tree promise
     = promise_obj ? promise_obj
 		  : get_coroutine_promise_proxy (current_function_decl);
-  tree expr;
-  if (BASELINK_P (meth))
-    expr = build_new_method_call (promise, meth, args, NULL_TREE,
-				  LOOKUP_NORMAL, NULL, complain);
-  else
-    {
-      expr = build_class_member_access_expr (promise, meth, NULL_TREE,
-					     true, complain);
-      vec<tree, va_gc> *real_args;
-      if (!args)
-	real_args = make_tree_vector ();
-      else
-	real_args = *args;
-      expr = build_op_call (expr, &real_args, complain);
-    }
-  return expr;
+  return coro_build_member_call (promise, meth, args, NULL, complain);
 }
 
 /* Caching get for the expression p.return_void ().  */
@@ -1115,6 +1159,16 @@ get_coroutine_return_void_expr (tree decl, location_t loc, bool musthave)
 	    = coro_build_promise_expression (current_function_decl, NULL,
 					     coro_return_void_identifier,
 					     loc, NULL, musthave, tf_none);
+	  /* If we need the call, say why it is not valid (a missing
+	     return_void has been diagnosed already).  */
+	  if (musthave && return_void == error_mark_node
+	      && lookup_promise_method (current_function_decl,
+					coro_return_void_identifier, loc,
+					/*musthave=*/false, tf_none))
+	    coro_build_promise_expression (current_function_decl, NULL,
+					   coro_return_void_identifier,
+					   loc, NULL, musthave,
+					   tf_warning_or_error);
 	  /* Don't cache an expression built while processing a template
 	     (for instance the body of an expansion statement in a
 	     non-template coroutine): it is only good for being
@@ -1319,6 +1373,27 @@ coro_diagnose_throwing_fn (tree fndecl)
   return false;
 }
 
+/* As above, for the call CALL to the function FNDECL, or to a function we
+   do not know if FNDECL is null (as for a call through a pointer).  */
+
+static bool
+coro_diagnose_throwing_call (tree call, tree fndecl)
+{
+  if (fndecl)
+    return coro_diagnose_throwing_fn (fndecl);
+  if (!expr_noexcept_p (call, tf_none))
+    {
+      auto_diagnostic_group d;
+      location_t loc = cp_expr_loc_or_input_loc (call);
+      error_at (loc, "the expression %qE is required to be non-throwing",
+		call);
+      inform (loc, "the function called must be declared with"
+		   " %<noexcept(true)%>");
+      return true;
+    }
+  return false;
+}
+
 static bool
 coro_diagnose_throwing_final_aw_expr (tree expr)
 {
@@ -1328,11 +1403,12 @@ coro_diagnose_throwing_final_aw_expr (tree expr)
     expr = TREE_OPERAND (expr, 0);
   if (TREE_CODE (expr) == TARGET_EXPR)
     expr = TARGET_EXPR_INITIAL (expr);
-  tree fn = NULL_TREE;
-  if (TREE_CODE (expr) == CALL_EXPR)
-    fn = CALL_EXPR_FN (expr);
-  else if (TREE_CODE (expr) == AGGR_INIT_EXPR)
-    fn = AGGR_INIT_EXPR_FN (expr);
+  if (TREE_CODE (expr) == CALL_EXPR || TREE_CODE (expr) == AGGR_INIT_EXPR)
+    /* The function called might not be known, for instance if
+       final_suspend is a data member that points to a function
+       (c++/122857).  */
+    return coro_diagnose_throwing_call (expr,
+					cp_get_callee_fndecl_nofold (expr));
   else if (TREE_CODE (expr) == CONSTRUCTOR)
     return false;
   else
@@ -1340,8 +1416,6 @@ coro_diagnose_throwing_final_aw_expr (tree expr)
       gcc_checking_assert (0 && "unhandled expression type");
       return false;
     }
-  fn = TREE_OPERAND (fn, 0);
-  return coro_diagnose_throwing_fn (fn);
 }
 
 /* Build a co_await suitable for later expansion.  */
@@ -1511,11 +1585,9 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
 
   /* I suppose we could check that this is contextually convertible to bool.  */
   tree awrd_func = NULL_TREE;
-  tree awrd_call
-    = build_new_method_call (e_proxy, awrd_meth, NULL, NULL_TREE, LOOKUP_NORMAL,
-			     &awrd_func, tf_warning_or_error);
-
-  if (!awrd_func || !awrd_call || awrd_call == error_mark_node)
+  tree awrd_call = coro_build_member_call (e_proxy, awrd_meth, NULL,
+					   &awrd_func, tf_warning_or_error);
+  if (!awrd_call || awrd_call == error_mark_node)
     return error_mark_node;
 
   /* The suspend method may return one of three types:
@@ -1528,16 +1600,15 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
      to from_address, so pass an rvalue now as well.  */
   h_proxy = move (h_proxy);
   vec<tree, va_gc> *args = make_tree_vector_single (h_proxy);
-  tree awsp_call
-    = build_new_method_call (e_proxy, awsp_meth, &args, NULL_TREE,
-			     LOOKUP_NORMAL, &awsp_func, tf_warning_or_error);
+  tree awsp_call = coro_build_member_call (e_proxy, awsp_meth, &args,
+					   &awsp_func, tf_warning_or_error);
 
   release_tree_vector (args);
-  if (!awsp_func || !awsp_call || awsp_call == error_mark_node)
+  if (!awsp_call || awsp_call == error_mark_node)
     return error_mark_node;
 
   bool ok = false;
-  tree susp_return_type = TREE_TYPE (TREE_TYPE (awsp_func));
+  tree susp_return_type = coro_call_return_type (awsp_call, awsp_func);
   if (same_type_p (susp_return_type, void_type_node))
     ok = true;
   else if (same_type_p (susp_return_type, boolean_type_node))
@@ -1564,20 +1635,18 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
 
   /* Finally, the type of e.await_resume() is the co_await's type.  */
   tree awrs_func = NULL_TREE;
-  tree awrs_call
-    = build_new_method_call (e_proxy, awrs_meth, NULL, NULL_TREE, LOOKUP_NORMAL,
-			     &awrs_func, tf_warning_or_error);
-
-  if (!awrs_func || !awrs_call || awrs_call == error_mark_node)
+  tree awrs_call = coro_build_member_call (e_proxy, awrs_meth, NULL,
+					   &awrs_func, tf_warning_or_error);
+  if (!awrs_call || awrs_call == error_mark_node)
     return error_mark_node;
 
   if (flag_exceptions && suspend_kind == FINAL_SUSPEND_POINT)
     {
-      if (coro_diagnose_throwing_fn (awrd_func))
+      if (coro_diagnose_throwing_call (awrd_call, awrd_func))
 	return error_mark_node;
-      if (coro_diagnose_throwing_fn (awsp_func))
+      if (coro_diagnose_throwing_call (awsp_call, awsp_func))
 	return error_mark_node;
-      if (coro_diagnose_throwing_fn (awrs_func))
+      if (coro_diagnose_throwing_call (awrs_call, awrs_func))
 	return error_mark_node;
       if (tree dummy = cxx_maybe_build_cleanup (e_var, tf_none))
 	{
@@ -1607,7 +1676,7 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
   if (e_var)
     e_proxy = e_var;
 
-  tree awrs_type = TREE_TYPE (TREE_TYPE (awrs_func));
+  tree awrs_type = coro_call_return_type (awrs_call, awrs_func);
   tree suspend_kind_cst = build_int_cst (integer_type_node,
 					 (int) suspend_kind);
   tree await_expr = build5_loc (loc, CO_AWAIT_EXPR,
@@ -1705,10 +1774,9 @@ finish_co_await_expr (location_t kw, tree expr)
     {
       /* try to build a = p.await_transform (e). */
       vec<tree, va_gc> *args = make_tree_vector_single (expr);
-      a = build_new_method_call (get_coroutine_promise_proxy (
-				   current_function_decl),
-				 at_meth, &args, NULL_TREE, LOOKUP_NORMAL,
-				 NULL, tf_warning_or_error);
+      a = coro_build_member_call (get_coroutine_promise_proxy
+				    (current_function_decl),
+				  at_meth, &args, NULL, tf_warning_or_error);
 
       /* As I read the section.
 	 We saw an await_transform method, so it's mandatory that we replace
