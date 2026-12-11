@@ -15096,6 +15096,25 @@ extend_temps_r (tree *tp, int *walk_subtrees, void *data)
       return NULL_TREE;
     }
 
+  /* Of a co_await, only the initializer of the awaiter (operand 2) is
+     evaluated as written.  Operand 0 is the original operand, which is
+     not evaluated, and the await_ready, await_suspend and await_resume
+     calls in operand 3 are expanded separately by the coroutine
+     transformation, which expects to find them unchanged.  Similarly, only
+     operand 1, the co_await, of a co_yield is evaluated.  */
+  if (TREE_CODE (*tp) == CO_AWAIT_EXPR)
+    {
+      cp_walk_tree (&TREE_OPERAND (*tp, 2), extend_temps_r, d, nullptr);
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    }
+  if (TREE_CODE (*tp) == CO_YIELD_EXPR)
+    {
+      cp_walk_tree (&TREE_OPERAND (*tp, 1), extend_temps_r, d, nullptr);
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    }
+
   if (TREE_CODE (*tp) == COND_EXPR)
     {
       cp_walk_tree (&TREE_OPERAND (*tp, 0), extend_temps_r, d, nullptr);
