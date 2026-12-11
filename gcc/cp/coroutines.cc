@@ -5662,7 +5662,9 @@ cp_coroutine_transform::analyze_fn_parms ()
       parm.lambda_cobj = lambda_p && DECL_NAME (arg) == closure_identifier;
 
       tree name = DECL_NAME (arg);
-      if (!name)
+      /* A frame field named '_' would be a name-independent member, which
+	 we could not look up by name; treat such parameters as unnamed.  */
+      if (!name || id_equal (name, "_"))
 	{
 	  char *buf = xasprintf ("_Coro_q%u___unnamed", parm_num);
 	  name = get_identifier (buf);
