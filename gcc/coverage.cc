@@ -646,9 +646,13 @@ coverage_begin_function (unsigned lineno_checksum, unsigned cfg_checksum)
   gcov_write_unsigned (cfg_checksum);
   gcov_write_string (IDENTIFIER_POINTER
 		     (DECL_ASSEMBLER_NAME (current_function_decl)));
+  /* The helper functions of a C++ coroutine are artificial, but the actor
+     contains the user's code of the coroutine body, so do not let gcov
+     ignore them.  */
   gcov_write_unsigned (DECL_ARTIFICIAL (current_function_decl)
 		       && !DECL_FUNCTION_VERSIONED (current_function_decl)
-		       && !DECL_LAMBDA_FUNCTION_P (current_function_decl));
+		       && !DECL_LAMBDA_FUNCTION_P (current_function_decl)
+		       && !cfun->coroutine_component);
   gcov_write_filename (remap_profile_filename (startloc.file));
   gcov_write_unsigned (startloc.line);
   gcov_write_unsigned (startloc.column);
