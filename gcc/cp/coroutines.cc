@@ -3491,6 +3491,7 @@ static void flatten_await_stmt (var_nest_node *, hash_set<tree> *,
 				hash_set<tree> *, coro_later_uses *);
 static void flatten_expr (tree *, coro_flatten_data *, bool);
 static void flatten_unordered (tree *, coro_flatten_data *);
+static bool flatten_split_init_p (tree, tree, hash_set<tree> *);
 
 /* Return true if STMT, when it is found inside a full expression, is
    something that we do not look into; either a nested statement (for
@@ -4636,6 +4637,28 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
       return;
 
     case INIT_EXPR:
+      {
+	/* An aggregate initializer that has to be split into the
+	   initialization of the individual elements (for example, because
+	   one of them is a statement-expression with a class type) is
+	   handled by flatten_await_stmt, in a node of its own.  The value of
+	   the initialization is the object, which is not changed by
+	   evaluating it again.  */
+	tree dest = TREE_OPERAND (expr, 0);
+	tree rhs = TREE_OPERAND (expr, 1);
+	if (TREE_CODE (rhs) == TARGET_EXPR
+	    && (TARGET_EXPR_ELIDING_P (rhs) || fd->temps_used->contains (rhs))
+	    && TARGET_EXPR_INITIAL (rhs))
+	  rhs = TARGET_EXPR_INITIAL (rhs);
+	if (TREE_CODE (rhs) == CONSTRUCTOR
+	    && flatten_split_init_p (dest, rhs, fd->temps_used))
+	  {
+	    *expr_p = dest;
+	    flatten_insert_node (fd, NULL_TREE, expr);
+	    return;
+	  }
+      }
+      /* FALLTHROUGH */
     case MODIFY_EXPR:
       /* The RHS is evaluated before the LHS.  */
       ops.quick_push ({ &TREE_OPERAND (expr, 1), false, true });
