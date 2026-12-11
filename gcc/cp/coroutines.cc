@@ -1557,6 +1557,10 @@ build_co_await (location_t loc, tree a, suspend_point_kind suspend_kind,
 		     " a coroutine handle");
       return error_mark_node;
     }
+  /* We resume the coroutine handle that is returned via its address.  */
+  if (TREE_CODE (susp_return_type) == RECORD_TYPE
+      && !get_handle_type_address (loc, susp_return_type))
+    return error_mark_node;
 
   /* Finally, the type of e.await_resume() is the co_await's type.  */
   tree awrs_func = NULL_TREE;
@@ -2185,7 +2189,7 @@ struct coro_aw_data
   tree cororet;    /* This is where to go if we suspend.  */
   tree corocont;   /* This is where to go if we continue.  */
   tree dispatch;   /* This is where we go if we restart the dispatch.  */
-  tree conthand;   /* This is the handle for a continuation.  */
+  tree conthand;   /* This is the address of a continuation.  */
   tree handle_type; /* Handle type for this coroutine...  */
   tree hfa_m;       /* ... and handle.from_address() for this.  */
   unsigned index;  /* This is our current resume index.  */
@@ -2357,7 +2361,10 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
   tree susp_call = suspend;
   if (TREE_CODE (suspend) == TARGET_EXPR)
     susp_call = TARGET_EXPR_INITIAL (suspend);
-  gcc_checking_assert (TREE_CODE (susp_call) == CALL_EXPR);
+  /* A call that returns a TREE_ADDRESSABLE class (such as a coroutine handle
+     with a non-trivial destructor) is an AGGR_INIT_EXPR (c++/126122).  */
+  gcc_checking_assert (TREE_CODE (susp_call) == CALL_EXPR
+		       || TREE_CODE (susp_call) == AGGR_INIT_EXPR);
   tree dummy_ch = build_dummy_object (data->handle_type);
   r = fold_convert (build_pointer_type (void_type_node), data->coro_fp);
   vec<tree, va_gc> *args = make_tree_vector_single (r);
@@ -2369,11 +2376,13 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
     /* Take the function type from the call rather than from the callee
        FUNCTION_DECL: there is none for a virtual await_suspend, which is
        called through an OBJ_TYPE_REF (c++/125289).  */
-    tree fn = get_callee_fndecl (susp_call);
-    tree fntype = TREE_TYPE (TREE_TYPE (CALL_EXPR_FN (susp_call)));
+    tree fn = cp_get_callee_fndecl_nofold (susp_call);
+    tree fntype = TREE_TYPE (TREE_TYPE (cp_get_callee (susp_call)));
     int argno = (TREE_CODE (fntype) == METHOD_TYPE
 		 || (fn && DECL_XOBJ_MEMBER_FUNCTION_P (fn)));
-    tree &arg = CALL_EXPR_ARG (susp_call, argno);
+    tree &arg = (TREE_CODE (susp_call) == AGGR_INIT_EXPR
+		 ? AGGR_INIT_EXPR_ARG (susp_call, argno)
+		 : CALL_EXPR_ARG (susp_call, argno));
     /* Handle await_suspend taking an unusual type (c++/123975).  */
     tree type = TYPE_ARG_TYPES (fntype);
     type = TREE_VALUE (chain_index (argno, type));
@@ -2424,11 +2433,17 @@ expand_one_await_expression (tree *expr, tree *await_expr, void *d)
     }
   else
     {
-      /* Handle return, save it to the continuation.  */
-      r = suspend;
-      if (!same_type_ignoring_top_level_qualifiers_p (susp_type,
-						      void_coro_handle_type))
-	r = build1_loc (loc, VIEW_CONVERT_EXPR, void_coro_handle_type, r);
+      /* Handle return: save the address of the coroutine to resume to the
+	 continuation.  The returned handle is a temporary, destroyed at the
+	 end of this full-expression, before we transfer control to that
+	 coroutine; the handle type need not be trivially copyable or
+	 destructible (c++/126122).  */
+      tree addr_m = get_handle_type_address (loc, susp_type);
+      if (addr_m)
+	r = build_new_method_call (suspend, addr_m, NULL, NULL_TREE,
+				   LOOKUP_NORMAL, NULL, tf_warning_or_error);
+      else
+	r = error_mark_node;
       r = cp_build_init_expr (loc, data->conthand, r);
       finish_expr_stmt (r);
       is_cont = true;
@@ -2741,8 +2756,10 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
   tree top_block = make_node (BLOCK);
   BIND_EXPR_BLOCK (actor_bind) = top_block;
 
+  /* The address of the coroutine to resume when an await_suspend returns
+     a coroutine handle (symmetric transfer).  */
   tree continuation = coro_build_artificial_var (loc, coro_actor_continue_id,
-						 void_coro_handle_type, actor,
+						 ptr_type_node, actor,
 						 NULL_TREE);
 
   DECL_CHAIN (continuation) = actor_hold;
@@ -2990,16 +3007,10 @@ build_actor_fn (location_t loc, tree coro_frame_type, tree actor, tree fnbody,
      execute as a tailcall allowing arbitrary chaining of coroutines.  */
   add_stmt (build_stmt (loc, LABEL_EXPR, continue_label));
 
-  /* Should have been set earlier by the coro_initialized code.  */
-  gcc_assert (void_coro_handle_address);
-
   /* We want to force a tail-call even for O0/1, so this expands the resume
      call into its underlying implementation.  */
-  tree addr = build_new_method_call (continuation, void_coro_handle_address,
-				     NULL, NULL_TREE, LOOKUP_NORMAL, NULL,
-				     tf_warning_or_error);
   tree resume = build_call_expr_loc
-    (loc, builtin_decl_explicit (BUILT_IN_CORO_RESUME), 1, addr);
+    (loc, builtin_decl_explicit (BUILT_IN_CORO_RESUME), 1, continuation);
 
   /* In order to support an arbitrary number of coroutine continuations,
      we must tail call them, at all optimization levels (PR100897).
