@@ -1280,6 +1280,10 @@ coro_diagnose_throwing_fn (tree fndecl)
 static bool
 coro_diagnose_throwing_final_aw_expr (tree expr)
 {
+  /* The call to a function that returns a reference is wrapped in an
+     INDIRECT_REF.  */
+  if (REFERENCE_REF_P (expr))
+    expr = TREE_OPERAND (expr, 0);
   if (TREE_CODE (expr) == TARGET_EXPR)
     expr = TARGET_EXPR_INITIAL (expr);
   tree fn = NULL_TREE;
