@@ -5710,12 +5710,17 @@ expand_one_truth_if (tree *expr, int *do_subtree, void *d)
 	     * the 'else' clause is fixed: 'true' for ||,'false' for &&.  */
 	  tree cond = TREE_OPERAND (*expr, 0);
 	  tree test1 = TREE_OPERAND (*expr, 1);
-	  tree fixed = needs_not ? boolean_true_node : boolean_false_node;
+	  /* The expression need not be boolean, or have the same type as its
+	     operands: fold makes A ? B : 0 with an integer type into A && B
+	     with that type when B is a comparison.  */
+	  tree type = TREE_TYPE (*expr);
+	  if (!same_type_p (TREE_TYPE (test1), type))
+	    test1 = build_nop (type, test1);
+	  tree fixed = constant_boolean_node (needs_not, type);
 	  if (needs_not)
-	    cond = build1 (TRUTH_NOT_EXPR, boolean_type_node, cond);
+	    cond = build1 (TRUTH_NOT_EXPR, TREE_TYPE (cond), cond);
 	  tree cond_expr
-	    = build3_loc (sloc, COND_EXPR, boolean_type_node,
-			  cond, test1, fixed);
+	    = build3_loc (sloc, COND_EXPR, type, cond, test1, fixed);
 	  *expr = cond_expr;
 	  if (tree res = cp_walk_tree (&COND_EXPR_COND (*expr),
 				       expand_one_truth_if, d, NULL))
