@@ -5863,6 +5863,46 @@ coro_full_expr_stmt_list_p (tree stmt)
   return flatten_stmt_list_p (TREE_OPERAND (stmt, 0), stmts);
 }
 
+/* tree-walk callback for await_statement_walker.  The body of a
+   statement-expression with a single statement is that statement alone,
+   unless -g has added debug statements to it, which keep the
+   STATEMENT_LIST (see pop_stmt_list).  When the body does not contain an
+   await expression or a co_return statement (for which finish_stmt_expr
+   always keeps the list), remove the debug statements and the list, so
+   that the way we flatten the expression that contains it (including the
+   locations of what we build) does not depend on -g.  */
+
+static tree
+coro_strip_debug_stmt_list (tree *stmt, int *do_subtree, void *)
+{
+  tree list = *stmt;
+  if (TYPE_P (list))
+    {
+      *do_subtree = 0;
+      return NULL_TREE;
+    }
+  if (TREE_CODE (list) != STATEMENT_LIST)
+    return NULL_TREE;
+  tree single = NULL_TREE;
+  bool debug = false;
+  for (tree s : tsi_range (list))
+    if (TREE_CODE (s) == DEBUG_BEGIN_STMT)
+      debug = true;
+    else if (single)
+      return NULL_TREE;
+    else
+      single = s;
+  if (!debug
+      || !single
+      || cp_walk_tree_without_duplicates (&single, find_await_or_return,
+					  NULL))
+    return NULL_TREE;
+  /* As finish_stmt_expr does for the statement alone.  */
+  TREE_TYPE (single) = TREE_TYPE (list);
+  *stmt = single;
+  return NULL_TREE;
+}
+
 static tree *loop_cond_prep (tree, vec<tree *> &, vec<tree *> &);
 
 /* STMT is a loop whose condition declares a variable (as in
@@ -6256,6 +6296,7 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
       if (!(cp_walk_tree (stmt, find_any_await, &await_ptr, &visited)))
 	return NULL_TREE; /* Nothing special to do here.  */
 
+      cp_walk_tree (stmt, coro_strip_debug_stmt_list, NULL, NULL);
       visited.empty ();
       awpts->saw_awaits = 0;
       hash_set<tree> truth_aoif_to_expand;
