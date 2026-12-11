@@ -1093,16 +1093,26 @@ get_coroutine_return_void_expr (tree decl, location_t loc, bool musthave)
 {
   if (coroutine_info *info = get_coroutine_info (decl))
     {
+      tree return_void = info->return_void;
       /* If we don't have it try to build it.  */
-      if (!info->return_void)
-	info->return_void
-	  = coro_build_promise_expression (current_function_decl, NULL,
-					   coro_return_void_identifier,
-					   loc, NULL, musthave, tf_none);
+      if (!return_void)
+	{
+	  return_void
+	    = coro_build_promise_expression (current_function_decl, NULL,
+					     coro_return_void_identifier,
+					     loc, NULL, musthave, tf_none);
+	  /* Don't cache an expression built while processing a template
+	     (for instance the body of an expansion statement in a
+	     non-template coroutine): it is only good for being
+	     substituted, not for use in the coroutine body (c++/126166).
+	     Errors are already diagnosed, so do cache those.  */
+	  if (!processing_template_decl || return_void == error_mark_node)
+	    info->return_void = return_void;
+	}
       /* Don't return an error if it's an optional call.  */
-      if (!musthave && info->return_void == error_mark_node)
+      if (!musthave && return_void == error_mark_node)
 	return NULL_TREE;
-      return info->return_void;
+      return return_void;
     }
   return musthave ? error_mark_node : NULL_TREE;
 }
