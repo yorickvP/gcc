@@ -3460,6 +3460,18 @@ coro_build_flatten_var (coro_flatten_data *fd, const char *prefix, tree type)
   return var;
 }
 
+/* Return true if CLEANUP, the cleanup for a temporary, was wrapped by
+   wrap_temporary_cleanups; so that if it throws, the variable that the
+   statement has initialized will be cleaned up.  */
+
+static bool
+coro_wrapped_cleanup_p (tree cleanup)
+{
+  return (cleanup
+	  && TREE_CODE (cleanup) == TRY_CATCH_EXPR
+	  && TRY_CATCH_IS_CLEANUP (cleanup));
+}
+
 /* Insert a new node that initializes VAR (which might be NULL_TREE) with INIT
    immediately before the one we are working on and flatten it.  Everything
    in the node we are working on will be evaluated after INIT.  */
@@ -3575,12 +3587,6 @@ flatten_promote_temp (tree *expr_p, coro_flatten_data *fd)
   if (cleanup)
     {
       TARGET_EXPR_CLEANUP (t) = NULL_TREE;
-      /* When the statement initializes a variable, wrap_temporary_cleanups
-	 arranges for that to be cleaned up if the cleanup for the temporary
-	 throws; we cannot represent that in the cleanup for a variable.  */
-      if (TREE_CODE (cleanup) == TRY_CATCH_EXPR
-	  && TRY_CATCH_IS_CLEANUP (cleanup))
-	cleanup = TREE_OPERAND (cleanup, 0);
       cp_walk_tree (&cleanup, replace_proxy, &pr, NULL);
     }
   /* Simplify for the case that we have an init containing the temp
@@ -4183,6 +4189,7 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 	  if (cp_walk_tree (&TREE_OPERAND (expr, 0), find_any_await, NULL,
 			    NULL))
 	    TREE_OPERAND (expr, 0) = var;
+	  tree cleanup = NULL_TREE;
 	  switch (TREE_CODE (init))
 	    {
 	      default: break;
@@ -4193,7 +4200,21 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 		  /* We can have non-lvalue-expressions here, but when we see
 		     a target expression, mark it as already used.  */
 		  if (TREE_CODE (inner) == TARGET_EXPR)
-		    fd->temps_used->add (inner);
+		    {
+		      fd->temps_used->add (inner);
+		      /* The awaiter replaces the temporary.  We use the usual
+			 cleanup for it, unless the one for the temporary also
+			 has to clean up a variable that the statement is
+			 initializing (see wrap_temporary_cleanups).  */
+		      if (coro_wrapped_cleanup_p (TARGET_EXPR_CLEANUP (inner))
+			  && same_type_p (TREE_TYPE (var), TREE_TYPE (inner)))
+			{
+			  cleanup = TARGET_EXPR_CLEANUP (inner);
+			  TARGET_EXPR_CLEANUP (inner) = NULL_TREE;
+			  proxy_replace pr = {inner, var};
+			  cp_walk_tree (&cleanup, replace_proxy, &pr, NULL);
+			}
+		    }
 		}
 		break;
 	      case CALL_EXPR:
@@ -4204,7 +4225,7 @@ flatten_expr (tree *expr_p, coro_flatten_data *fd, bool lvalue_p)
 		break;
 	    }
 	  TREE_OPERAND (expr, 2) = NULL_TREE;
-	  flatten_insert_node (fd, var, init);
+	  flatten_insert_node (fd, var, init, cleanup);
 	}
       return;
 
@@ -4668,6 +4689,36 @@ coro_build_guard_var (tree var)
   return flag;
 }
 
+/* Return true if any of the nodes in the list starting with N (or in the lists
+   for the arms of a conditional) has a cleanup made by
+   wrap_temporary_cleanups.  */
+
+static bool
+coro_any_wrapped_cleanup_p (var_nest_node *n)
+{
+  for (; n; n = n->next)
+    if (coro_wrapped_cleanup_p (n->cleanup)
+	|| coro_any_wrapped_cleanup_p (n->then_cl)
+	|| coro_any_wrapped_cleanup_p (n->else_cl))
+      return true;
+  return false;
+}
+
+/* If CLEANUP was made by wrap_temporary_cleanups, make the part of it that
+   cleans up the variable initialized by the statement conditional on FLAG.
+   In a coroutine the cleanups for the temporaries can also be run when it is
+   destroyed while suspended, part way through the statement.  */
+
+static tree
+coro_guard_wrapped_cleanup (tree cleanup, tree flag)
+{
+  if (coro_wrapped_cleanup_p (cleanup))
+    TREE_OPERAND (cleanup, 1)
+      = build3 (COND_EXPR, void_type_node, flag, TREE_OPERAND (cleanup, 1),
+		void_node);
+  return cleanup;
+}
+
 /* Add the statement for node N to the current statement list; if SET_FLAG is
    non-null, it is an expression to be evaluated on completion of that.  */
 
@@ -4940,6 +4991,20 @@ maybe_promote_temps (tree *stmt, void *d)
   gcc_checking_assert (root->next == NULL);
   tree vlist = NULL_TREE;
   var_nest_node *t = root;
+  /* When the statement initializes a variable, and the cleanup for one of
+     the temporaries has to deal with that if it throws, we need to know
+     whether the initialization was completed.  */
+  tree init_done = NULL_TREE;
+  while (t->prev)
+    t = t->prev;
+  if (coro_any_wrapped_cleanup_p (t))
+    {
+      init_done = build_lang_decl (VAR_DECL, get_identifier ("init_guard"),
+				   boolean_type_node);
+      DECL_ARTIFICIAL (init_done) = true;
+      DECL_INITIAL (init_done) = boolean_false_node;
+    }
+  t = root;
   /* We build the bind scope expression from the bottom-up.
      EXPR_LIST holds the inner expression nest at the current cleanup
      level (becoming the final expression list when we've exhausted the
@@ -4965,6 +5030,10 @@ maybe_promote_temps (tree *stmt, void *d)
 	  cleanup = t->cleanup;
 	  if (!cleanup)
 	    cleanup = cxx_maybe_build_cleanup (var, tf_warning_or_error);
+	  else if (init_done)
+	    cleanup = coro_guard_wrapped_cleanup (cleanup, init_done);
+	  if (!t->cleanup)
+	    ;
 	  else if (t->eh_only)
 	    {
 	      /* This cleanup is not to be run when the statements that follow
@@ -4996,6 +5065,16 @@ maybe_promote_temps (tree *stmt, void *d)
 	}
       else
 	coro_add_node_stmt (t);
+      if (init_done)
+	{
+	  for (unsigned i = 0; i < cond_cleanups.length (); i += 3)
+	    /* These are already conditional on their own guards.  */
+	    coro_guard_wrapped_cleanup (TREE_OPERAND (cond_cleanups[i], 1),
+					init_done);
+	  if (t == root)
+	    finish_expr_stmt (build2 (MODIFY_EXPR, boolean_type_node,
+				      init_done, boolean_true_node));
+	}
       if (guard)
 	{
 	  finish_expr_stmt (cp_build_init_expr (guard, boolean_true_node));
@@ -5041,6 +5120,16 @@ maybe_promote_temps (tree *stmt, void *d)
       t = t->prev;
       delete old;
     } while (t);
+
+  if (init_done)
+    {
+      tree new_list = push_stmt_list ();
+      DECL_CHAIN (init_done) = vlist;
+      vlist = init_done;
+      add_decl_expr (init_done);
+      add_stmt (expr_list);
+      expr_list = pop_stmt_list (new_list);
+    }
 
   /* Now produce the bind expression containing the 'promoted' temporaries
      as its variable list, and the cleanup nest as the statement.  */
