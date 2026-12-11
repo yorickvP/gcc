@@ -6173,6 +6173,8 @@ cp_coroutine_transform::build_frame_scope_type (enum tag_types tag,
   tree type = xref_tag (tag, get_fn_local_identifier (orig_fn_decl, buf));
   free (buf);
   DECL_CONTEXT (TYPE_NAME (type)) = DECL_CONTEXT (orig_fn_decl);
+  /* Like the frame type, this is an implementation detail.  */
+  TYPE_ARTIFICIAL (type) = true;
   type = begin_class_definition (type);
   /* finish_struct expects the fields in reverse order.  */
   tree field_list = NULL_TREE;
