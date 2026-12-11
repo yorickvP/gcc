@@ -1146,7 +1146,11 @@ coro_common_keyword_context_valid_p (tree fndecl, location_t kw_loc,
       return false;
     }
 
-  if (varargs_function_p (fndecl))
+  /* A parameter-declaration-clause of just '...' gives a function type
+     without TYPE_ARG_TYPES; before C++26 TYPE_NO_NAMED_ARGS_STDARG_P is
+     not set for it, so varargs_function_p does not recognize it.  */
+  if (varargs_function_p (fndecl)
+      || TYPE_ARG_TYPES (TREE_TYPE (fndecl)) == NULL_TREE)
     {
       /* [dcl.fct.def.coroutine] The parameter-declaration-clause of the
 	 coroutine shall not terminate with an ellipsis that is not part
