@@ -170,6 +170,7 @@ extern tree make_postcondition_variable		(cp_expr);
 extern tree make_postcondition_variable		(cp_expr, tree);
 extern void check_param_in_postcondition	(tree, location_t);
 extern void check_postconditions_in_redecl	(tree, tree);
+extern void check_coroutine_postcondition_parms	(tree);
 extern void maybe_update_postconditions		(tree);
 extern void rebuild_postconditions		(tree);
 extern bool check_postcondition_result		(tree, tree, location_t);

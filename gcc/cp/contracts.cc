@@ -638,6 +638,30 @@ check_postconditions_in_redecl (tree olddecl, tree newdecl)
     }
 }
 
+/* FNDECL is a coroutine.  A coroutine behaves as if the top-level
+   cv-qualifiers of its parameters were removed ([dcl.fct.def.coroutine]),
+   so a non-reference parameter that is odr-used in a postcondition cannot
+   satisfy the requirement that it be const ([dcl.contract.func]).  Diagnose
+   such uses.  */
+
+void
+check_coroutine_postcondition_parms (tree fndecl)
+{
+  for (tree parm = FUNCTION_FIRST_USER_PARM (fndecl); parm;
+       parm = DECL_CHAIN (parm))
+    if (parm_used_in_post_p (parm)
+	&& !TYPE_REF_P (TREE_TYPE (parm)))
+      {
+	auto_diagnostic_group d;
+	error_at (DECL_SOURCE_LOCATION (parm),
+		  "value parameter %qD of a coroutine cannot be used in a "
+		  "postcondition", parm);
+	inform (DECL_SOURCE_LOCATION (fndecl),
+		"a coroutine behaves as if its parameters were not "
+		"%<const%>-qualified");
+      }
+}
+
 /* Map from FUNCTION_DECL to a FUNCTION_DECL for either the PRE_FN or POST_FN.
    These are used to parse contract conditions and are called inside the body
    of the guarded function.  */

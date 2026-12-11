@@ -33,6 +33,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "gcc-rich-location.h"
 #include "hash-map.h"
 #include "coroutines.h"
+#include "contracts.h"
 
 /* ================= Debug. ================= */
 
@@ -1221,6 +1222,12 @@ coro_function_valid_p (tree fndecl)
 			" did you mean %<co_return%>?");
       return false;
     }
+
+  /* Postconditions were parsed before we knew that this is a coroutine;
+     check their uses of parameters now.  This does not prevent further
+     processing of the coroutine.  */
+  if (flag_contracts)
+    check_coroutine_postcondition_parms (fndecl);
 
   return true;
 }
