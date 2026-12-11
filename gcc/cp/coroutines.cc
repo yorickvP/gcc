@@ -6194,12 +6194,17 @@ register_bind_scope (tree bind, vec<tree *> &inner,
 	buf = xasprintf ("_D%u_%u_%u", lvd->nest_depth, lvd->bind_indx,
 			 serial++);
 
-      /* TODO: Figure out if we should build a local type that has any
-	 excess alignment or size from the original decl.  */
       tree *field_list = &(*lvd->scopes)[scope].fields;
       local_var.field_id = coro_make_frame_entry (field_list, buf,
 						  lvtype, lvd->loc);
       local_var.field_decl = *field_list;
+      /* Keep any alignment the user asked for (with alignas or the aligned
+	 attribute), which can be more than that of the type.  */
+      if (DECL_USER_ALIGN (lvar))
+	{
+	  SET_DECL_ALIGN (local_var.field_decl, DECL_ALIGN (lvar));
+	  DECL_USER_ALIGN (local_var.field_decl) = true;
+	}
       free (buf);
       /* We don't walk any of the local var sub-trees, they won't contain
 	 any bind exprs.  */
