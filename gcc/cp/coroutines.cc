@@ -1206,6 +1206,12 @@ coro_function_valid_p (tree fndecl)
       || get_coroutine_promise_type (fndecl) == NULL_TREE)
     return false;
 
+  /* We cannot make frame copies of parameters with erroneous types (for
+     example incomplete types, which have already been diagnosed).  */
+  for (tree arg = DECL_ARGUMENTS (fndecl); arg; arg = DECL_CHAIN (arg))
+    if (error_operand_p (arg))
+      return false;
+
   if (current_function_returns_value || current_function_returns_null)
     {
        /* TODO: record or extract positions of returns (and the first coro
