@@ -6137,8 +6137,9 @@ register_bind_scope (tree bind, vec<tree *> &inner,
 	  && TREE_CODE (lvar) != VAR_DECL)
 	continue;
 
-      /* We don't move static vars into the frame. */
-      local_var.is_static = TREE_STATIC (lvar);
+      /* We don't move static vars into the frame, nor block-scope extern
+	 declarations, which do not declare an automatic variable.  */
+      local_var.is_static = TREE_STATIC (lvar) || DECL_EXTERNAL (lvar);
       if (local_var.is_static)
 	continue;
 
