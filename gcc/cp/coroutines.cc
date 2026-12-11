@@ -6189,9 +6189,25 @@ await_statement_walker (tree *stmt, int *do_subtree, void *d)
 		  find_any_await, &await_ptr, &visited)))
 	      return NULL_TREE; /* Nothing special to do here.  */
 
+	    /* The condition is now evaluated at the end of the body, so
+	       that a continue statement for this loop has to become a jump
+	       to that.  */
+	    location_t cloc = cp_expr_loc_or_loc (DO_COND (do_stmt),
+						  EXPR_LOCATION (do_stmt));
+	    char *buf = xasprintf ("do.cond.%u", awpts->cond_number++);
+	    tree cond_label = create_named_label_with_ctx (cloc, buf, NULL_TREE);
+	    free (buf);
+	    hash_set<tree> visited_continue;
+	    replace_continue_data rd = { DO_NAME (do_stmt), cond_label,
+					 false, &visited_continue };
+	    if ((res = cp_walk_tree (&DO_BODY (do_stmt), replace_continue,
+				     &rd, &visited_continue)))
+	      return res;
+
 	    tree insert_list = push_stmt_list ();
 	    /* The original do stmt body.  */
 	    add_stmt (DO_BODY (do_stmt));
+	    add_stmt (build_stmt (cloc, LABEL_EXPR, cond_label));
 	    coro_build_add_if_not_cond_break (DO_COND (do_stmt));
 	    /* The new while body.  */
 	    DO_BODY (do_stmt) = pop_stmt_list (insert_list);
